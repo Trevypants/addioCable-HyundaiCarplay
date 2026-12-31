@@ -13,6 +13,7 @@
 //! Everything is logged to stdout with a monotonic timestamp; the car script captures it.
 
 mod aa;
+mod car_consumption;
 mod conf;
 mod dhcpd;
 mod ev;
@@ -2463,7 +2464,8 @@ async fn run(mut c: conf::Conf) {
             soc_pct: live,
             soh_pct: ev::read_soh(&ev_profile, &c.ev_soc_file),
             ..Default::default()
-        };
+        }
+        .with_saved_consumption(&ev_profile, &c.ev_soc_file);
         let st = ev::status_value(&ev_profile, &init_tel, c.ev_soc, c.ev_range);
         log!(
             "ev: EV routing on - battery {} Wh, plugs {}, can {}, charge {}, status {st}",
@@ -2478,7 +2480,7 @@ async fn run(mut c: conf::Conf) {
             }
         );
         if c.ev_soc.or(live).is_some() {
-            ev_models.set_aux_power_w(ev::carplay_aux_power_w(&init_tel));
+            ev_models.set_consumption(&init_tel);
             vehicle.push_status(&st);
         }
         ev::set_aa_ev_forced(c.ev_pinned);

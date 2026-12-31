@@ -1,0 +1,44 @@
+# Our own versions: each merge into `car` gets a tag, named after the official release it is built on and
+# our revision of it, such as car-v1.2.104-1. The zip of the ioniqApp fork is built from such a tag.
+name: Car version
+
+on:
+  push:
+    branches: [car]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: car-version
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag
+    if: github.repository == 'Trevypants/addioCable-HyundaiCarplay'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # the tag
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Tag this commit
+        run: |
+          set -euo pipefail
+          if [ -n "$(git tag --points-at HEAD 'car-v*')" ]; then
+            echo "This commit has its version already: $(git tag --points-at HEAD 'car-v*')"
+            exit 0
+          fi
+          # The official tags are read from the original project: pushing one here would start its release.
+          git fetch -q https://github.com/LocalPaperAI/addioCable-HyundaiCarplay.git 'refs/tags/v*:refs/tags/v*'
+          official=$(git describe --tags --abbrev=0 --match 'v*')
+          last=$(git tag --list "car-$official-*" | sed 's/.*-//' | sort -n | tail -n 1)
+          tag="car-$official-$((${last:-0} + 1))"
+          git tag "$tag"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $tag" >> "$GITHUB_STEP_SUMMARY"
