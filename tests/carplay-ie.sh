@@ -55,6 +55,7 @@ ap_start() { :; }
 wait_ap() { return 0; }
 ap_brief() { echo "mode=AP state=COMPLETED"; }
 ampdu_lowlat_wanted() { return 1; }
+ampdu_txaggr_off_wanted() { return 0; }
 chanim_wanted() { return 1; }
 on_5g() { return 0; }
 

@@ -23,6 +23,141 @@ case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *st
 [ -n "${1:-}" ] && MODE=$1
 USB_WIFI=$OM/iap2/usb-wifi
 USB_LOCK=/run/addio-usb-start
+MOUNTS=${MOUNTS:-/proc/mounts}
+usb_mounts(){
+  while read -r _um_dev _um_dir _um_rest; do
+    case "$_um_dir" in /media/usb*|/run/media*|/mnt/usb*) printf '%s\n' "$_um_dir" ;; esac
+  done 2>/dev/null < "$MOUNTS"
+}
+MAX20037_SYSFS=${MAX20037_SYSFS:-/sys}
+MAX20037_VBUS_SLEEP=${MAX20037_VBUS_SLEEP:-1}
+MAX20037_POLL_MAX=${MAX20037_POLL_MAX:-6}
+MAX20037_POLL_STEP=${MAX20037_POLL_STEP:-1}
+max20037_log(){
+  if command -v L >/dev/null 2>&1 && [ -n "${LOG:-}" ]; then
+    L "$*"
+  else
+    mkdir -p "$R" 2>/dev/null
+    printf '[%s] %s\n' "$(date '+%H:%M:%S' 2>/dev/null)" "$*" >> "$R/max20037.log" 2>/dev/null || :
+    if command -v usb_watch >/dev/null 2>&1; then usb_watch "$*"; fi
+  fi
+}
+max20037_replay_log(){
+  [ -s "$R/max20037.log" ] || return 0
+  cat "$R/max20037.log" >> "$LOG" 2>/dev/null || :
+  rm -f "$R/max20037.log" 2>/dev/null || :
+}
+# Opt-in (ioniqApp#136): switch the front USB port's Maxim MAX20037 charger emulator from stock
+# BC1.2 CDP (reg 0x02 = 0x4c) to pure High-Speed SDP pass-through (0x0c) with a 1 s VBUS cold-cycle
+# once per boot before USB Wi-Fi driver load. Never cuts VBUS while USB storage is attached, and
+# restores CDP 0x4c automatically if no supported USB Wi-Fi adapter enumerates within ~6 s.
+max20037_sdp_apply(){
+  [ -f "$OM/iap2/max20037_sdp" ] && [ -d "$USB_WIFI" ] || return 0
+  [ ! -e "$R/max20037.done" ] || return 0
+  if [ -n "$(usb_mounts)" ]; then
+    max20037_log "max20037: skipped (USB storage mounted)"
+    return 0
+  fi
+  for _m37_sd in "$MAX20037_SYSFS"/block/sd*; do
+    [ -e "$_m37_sd" ] || continue
+    if [ "$(cat "$_m37_sd/removable" 2>/dev/null)" = 1 ]; then
+      max20037_log "max20037: skipped (removable USB storage ${_m37_sd##*/} present)"
+      return 0
+    fi
+    case "$(readlink -f "$_m37_sd" 2>/dev/null || readlink "$_m37_sd" 2>/dev/null || true)" in
+      */usb*)
+        max20037_log "max20037: skipped (USB block device ${_m37_sd##*/} present)"
+        return 0 ;;
+    esac
+  done
+  _m37_set=$(command -v i2cset 2>/dev/null || true)
+  [ -n "$_m37_set" ] || { [ -x /usr/sbin/i2cset ] && _m37_set=/usr/sbin/i2cset; }
+  _m37_get=$(command -v i2cget 2>/dev/null || true)
+  [ -n "$_m37_get" ] || { [ -x /usr/sbin/i2cget ] && _m37_get=/usr/sbin/i2cget; }
+  if [ -z "$_m37_set" ] || [ -z "$_m37_get" ]; then
+    max20037_log "max20037: skipped (i2cset/i2cget not found)"
+    return 0
+  fi
+  _m37_addr=""; _m37_dev=""
+  for _m37_pair in "7-0030:0x30" "7-0033:0x33"; do
+    _m37_cand_d="$MAX20037_SYSFS/bus/i2c/devices/${_m37_pair%:*}"
+    if [ -d "$_m37_cand_d" ] && [ -e "$_m37_cand_d/driver" ]; then
+      _m37_addr="${_m37_pair#*:}"; _m37_dev="$_m37_cand_d"; break
+    fi
+  done
+  if [ -z "$_m37_addr" ]; then
+    _m37_fb_a=""; _m37_fb_d=""
+    for _m37_pair in "7-0030:0x30" "7-0033:0x33"; do
+      _m37_cand_d="$MAX20037_SYSFS/bus/i2c/devices/${_m37_pair%:*}"
+      _m37_cand_a="${_m37_pair#*:}"
+      [ -d "$_m37_cand_d" ] || continue
+      [ -n "$_m37_fb_a" ] || { _m37_fb_a="$_m37_cand_a"; _m37_fb_d="$_m37_cand_d"; }
+      case "$("$_m37_get" -f -y 7 "$_m37_cand_a" 0x02 2>/dev/null || true)" in
+        0x[0-9a-fA-F]*) _m37_addr="$_m37_cand_a"; _m37_dev="$_m37_cand_d"; break ;;
+      esac
+    done
+    [ -n "$_m37_addr" ] || { _m37_addr="$_m37_fb_a"; _m37_dev="$_m37_fb_d"; }
+  fi
+  if [ -z "$_m37_addr" ]; then
+    max20037_log "max20037: skipped (no 7-0030 or 7-0033 I2C device)"
+    return 0
+  fi
+  mkdir -p "$R" 2>/dev/null
+  : > "$R/max20037.done" 2>/dev/null || :
+  _m37_r0_pre=$("$_m37_get" -f -y 7 "$_m37_addr" 0x00 2>/dev/null || true)
+  _m37_r2_pre=$("$_m37_get" -f -y 7 "$_m37_addr" 0x02 2>/dev/null || true)
+  max20037_log "max20037: i2c-7 $_m37_addr before: reg00=${_m37_r0_pre:-err} reg02=${_m37_r2_pre:-err}"
+  if ! "$_m37_set" -f -y 7 "$_m37_addr" 0x02 0x0c 2>/dev/null; then
+    max20037_log "max20037: i2cset reg02=0x0c failed - leaving VBUS untouched"
+    return 0
+  fi
+  if [ -w "$_m37_dev/vbus" ]; then
+    echo 0 > "$_m37_dev/vbus" 2>/dev/null || true
+    [ "$MAX20037_VBUS_SLEEP" = 0 ] || sleep "$MAX20037_VBUS_SLEEP"
+    echo 1 > "$_m37_dev/vbus" 2>/dev/null || true
+    _m37_vbus_how="sysfs vbus"
+    case "$("$_m37_get" -f -y 7 "$_m37_addr" 0x02 2>/dev/null || true)" in
+      0x0c|0x0C) ;;
+      *)
+        "$_m37_set" -f -y 7 "$_m37_addr" 0x02 0x0c 2>/dev/null || true
+        _m37_vbus_how="sysfs vbus+reassert" ;;
+    esac
+  else
+    case "$_m37_r0_pre" in
+      0x[0-9a-fA-F]*)
+        _m37_r0_off=$(printf '0x%02x' $(( $_m37_r0_pre & 0xdf )))
+        _m37_r0_on=$(printf '0x%02x' $(( $_m37_r0_pre | 0x20 )))
+        "$_m37_set" -f -y 7 "$_m37_addr" 0x00 "$_m37_r0_off" 2>/dev/null || true
+        [ "$MAX20037_VBUS_SLEEP" = 0 ] || sleep "$MAX20037_VBUS_SLEEP"
+        "$_m37_set" -f -y 7 "$_m37_addr" 0x00 "$_m37_r0_on" 2>/dev/null || true
+        _m37_vbus_how="reg00 EN_DCDC ($_m37_r0_off->$_m37_r0_on)" ;;
+      *)
+        _m37_vbus_how="skipped (no vbus sysfs and unreadable reg00)" ;;
+    esac
+  fi
+  _m37_t0=""; read -r _m37_t0 _m37_rest 2>/dev/null < "${UPTIME_FILE:-/proc/uptime}" || _m37_t0=""
+  _m37_found=0; _m37_i=0
+  while [ "$_m37_i" -lt "$MAX20037_POLL_MAX" ]; do
+    if sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1; then
+      _m37_found=1; break
+    fi
+    [ "$MAX20037_POLL_STEP" = 0 ] || sleep "$MAX20037_POLL_STEP"
+    _m37_i=$((_m37_i + 1))
+  done
+  if [ "$_m37_found" = 0 ] && sh "$USB_WIFI/usb-wifi.sh" present >/dev/null 2>&1; then
+    _m37_found=1
+  fi
+  _m37_r0_post=$("$_m37_get" -f -y 7 "$_m37_addr" 0x00 2>/dev/null || true)
+  _m37_r2_post=$("$_m37_get" -f -y 7 "$_m37_addr" 0x02 2>/dev/null || true)
+  if [ "$_m37_found" = 1 ]; then
+    _m37_t1=""; read -r _m37_t1 _m37_rest 2>/dev/null < "${UPTIME_FILE:-/proc/uptime}" || _m37_t1=""
+    max20037_log "max20037: SDP 0x0c + VBUS cycle ($_m37_vbus_how) OK: reg00=${_m37_r0_post:-err} reg02=${_m37_r2_post:-err}, USB Wi-Fi enumerated after ${_m37_i}s (t0=${_m37_t0:-?} t1=${_m37_t1:-?})"
+  else
+    "$_m37_set" -f -y 7 "$_m37_addr" 0x02 0x4c 2>/dev/null || true
+    _m37_r2_rst=$("$_m37_get" -f -y 7 "$_m37_addr" 0x02 2>/dev/null || true)
+    max20037_log "max20037: no USB Wi-Fi adapter enumerated within ${MAX20037_POLL_MAX}s after VBUS cycle ($_m37_vbus_how; reg00=${_m37_r0_post:-err} reg02=${_m37_r2_post:-err}) - restored CDP 0x4c (reg02=${_m37_r2_rst:-err}) for 1.5 A phone charging"
+  fi
+}
 if [ -d "$USB_WIFI" ] && [ -r "$USB_WIFI/usb-projection.sh" ]; then
   . "$USB_WIFI/usb-projection.sh"
   usb_enter "$MODE"
@@ -50,13 +185,7 @@ DEFAULT_SSID=Hyundai-CarPlay
 VBT_CONF=${IAP2_VBT_CONF:-/app/data/vbt/VBTConfig.json}
 WLAN_ADDR_FILE=${IAP2_WLAN_ADDR_FILE:-/sys/class/net/wlan0/address}
 # No awk: this is asked some 20 times before the phone is dialled, and a process start takes ~65 ms at boot.
-# Defined before vbt_custom_name so top-level refresh_vbt_name can check USB iap2_model_ssid cleanly.
-MOUNTS=${MOUNTS:-/proc/mounts}
-usb_mounts(){
-  while read -r _um_dev _um_dir _um_rest; do
-    case "$_um_dir" in /media/usb*|/run/media*|/mnt/usb*) printf '%s\n' "$_um_dir" ;; esac
-  done 2>/dev/null < "$MOUNTS"
-}
+# usb_mounts is defined above (before usb_enter) so both MAX20037 and top-level refresh_vbt_name can use it.
 # Auto-name the AP SSID from the car's custom Bluetooth "Device Name" when set in Hyundai Bluetooth
 # Settings (ioniqApp#25; opt-out: $OM/iap2/model_ssid or USB iap2_model_ssid), otherwise per vehicle
 # model (VBTConfig.json "Default Device Name"). LG firmware writes "Soul" as an early-boot placeholder:
@@ -90,6 +219,9 @@ vbt_model_ssid(){
     *[Ii]30*) printf '%s\n' i30-CarPlay ;;
     *[Ee]lantra*|*[Aa]vante*) printf '%s\n' Elantra-CarPlay ;;
     *[Tt]ucson*) printf '%s\n' Tucson-CarPlay ;;
+    *[Kk]ona*) printf '%s\n' Kona-CarPlay ;;
+    *[Ss]portage*) printf '%s\n' Sportage-CarPlay ;;
+    *[Gg]enesis*|*[Gg][Vv]60*|*[Gg][Vv]70*|*[Gg][Vv]80*|*[Gg]80*) printf '%s\n' Genesis-CarPlay ;;
     *) printf '%s\n' "$DEFAULT_SSID" ;;
   esac
 }
@@ -644,8 +776,8 @@ oem_wifi_stop(){
 # IEs (`50:6F:9A:09`) into CarPlay SoftAP beacons/associations (opt-out: `p2p_on`).
 p2p_disabled_wanted(){ [ -f "$OM/iap2/p2p_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_p2p_on" ] && return 1; done; return 0; }
 apsd_off_wanted(){ [ -f "$OM/iap2/apsd_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_apsd_on" ] && return 1; done; return 0; }
-ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_stock" ] && return 1; done; return 0; }
-ampdu_txaggr_off_wanted(){ [ -f "$OM/iap2/ampdu_txaggr_on" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_txaggr_on" ] && return 1; done; return 0; }
+ampdu_lowlat_wanted(){ [ -f "$OM/iap2/ampdu_stock" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_stock" ] && return 1; done; [ -f "$OM/iap2/ampdu_lowlat" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_lowlat" ] && return 0; done; return 1; }
+ampdu_txaggr_off_wanted(){ for _tx in ampdu_txaggr_on ampdu_stock; do [ -f "$OM/iap2/$_tx" ] && return 1; for m in $(usb_mounts); do [ -f "$m/iap2_$_tx" ] && return 1; done; done; return 0; }
 ampdu_tid_off_wanted(){ [ -f "$OM/iap2/ampdu_tid_off" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_ampdu_tid_off" ] && return 0; done; return 1; }
 band_24_wanted(){ [ -f "$OM/iap2/band_24" ] && return 0; for m in $(usb_mounts); do [ -f "$m/iap2_band_24" ] && return 0; done; return 1; }
 # Apple MFi Wireless CarPlay Vendor IE (OUI 00:A0:40) + IEEE 802.11u Vehicular Interworking IE
@@ -708,6 +840,8 @@ carplay_ie_meta(){
   case "${_vbt_name:-} ${_vbt_custom:-} ${SSID:-}" in
     *[Ee][Vv][0-9]*|*[Kk][Ii][Aa]*|*[Nn][Ii][Rr][Oo]*|*[Ss]portage*|*[Ss]orento*|*[Cc]eed*|*[Ss]tonic*|*[Pp]icanto*)
       _cp_mfg="Kia" ;;
+    *[Gg]enesis*|*[Gg][Vv]60*|*[Gg][Vv]70*|*[Gg][Vv]80*|*[Gg]80*)
+      _cp_mfg="Genesis" ;;
     *)
       _cp_mfg="Hyundai" ;;
   esac
@@ -787,11 +921,11 @@ conf_24(){
 #   alt   - the shape of a 5 GHz AP config reported working on this platform: ap_scan=1,
 #           group=CCMP, no country line
 # On European head units, 80 MHz VHT80 on ch 149 (5735-5815 MHz) overlaps the 5795-5815 MHz
-# CEN DSRC 2W road-toll beacon band (ch 161), and 40 MHz HT40 doubles adjacent-channel CCA stalls
-# vs 20 MHz HT20 while wireless CarPlay/AA uses < 15 Mbps. European Gen5W_L rootfs images carry
-# `5W.XXX.` in /etc/version.txt (`260128`/`260820`) while shipping `/app/bin/AppEURadio` (and
-# `/log_data/backtrace/AppEURadio`). Detect EU units via AppEURadio OR `.EUR.` and default them to
-# 20 MHz HT20 (`bw_cap=0x1`, `vhtmode=0`) unless `ht40` or `vht80` is explicitly requested.
+# CEN DSRC 2W road-toll beacon band (ch 161), while 40 MHz VHT (bw_cap=0x3, vhtmode=1, ch 149+153)
+# stays clear of DSRC and preserves full burst headroom for 60 fps CarPlay H.264 video (#197).
+# Detect EU units via AppEURadio OR `.EUR.` and default them to 40 MHz VHT unless `vht80` or
+# explicit `no_vht` (20 MHz) is requested. Check vht80/ht40 BEFORE no_vht so explicit width
+# upgrades are never shadowed by a stale no_vht marker.
 eu_unit_detected(){
   [ -e "${IAP2_EU_RADIO:-/app/bin/AppEURadio}" ] && return 0
   [ -d "${IAP2_EU_BT:-/log_data/backtrace/AppEURadio}" ] && return 0
@@ -799,13 +933,12 @@ eu_unit_detected(){
   return 1
 }
 no_vht_wanted(){
-  [ -f "$OM/iap2/no_vht" ] && return 0
-  for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done
-  [ -f "$OM/iap2/ht40" ] && return 1
-  for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 1; done
   [ -f "$OM/iap2/vht80" ] && return 1
   for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
-  eu_unit_detected && return 0
+  [ -f "$OM/iap2/ht40" ] && return 1
+  for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 1; done
+  [ -f "$OM/iap2/no_vht" ] && return 0
+  for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 0; done
   return 1
 }
 ht40_only_wanted(){
@@ -813,6 +946,9 @@ ht40_only_wanted(){
   for m in $(usb_mounts); do [ -f "$m/iap2_vht80" ] && return 1; done
   [ -f "$OM/iap2/ht40" ] && return 0
   for m in $(usb_mounts); do [ -f "$m/iap2_ht40" ] && return 0; done
+  [ -f "$OM/iap2/no_vht" ] && return 1
+  for m in $(usb_mounts); do [ -f "$m/iap2_no_vht" ] && return 1; done
+  eu_unit_detected && return 0
   return 1
 }
 conf_5(){
@@ -822,7 +958,7 @@ conf_5(){
     [ -n "$_ve5" ] && echo "ap_vendor_elements=$_ve5"
     if ! no_vht_wanted; then
       echo "p2p_go_ht40=1"
-      ht40_only_wanted || echo "p2p_go_vht=1"
+      echo "p2p_go_vht=1"
     fi
     sed -e '/^[[:space:]]*frequency=/d' -e '/^[[:space:]]*scan_freq=/d' -e '/^country=/d' -e '/^[[:space:]]*group=/d' -e '/^p2p_disabled=/d' -e '/^ap_vendor_elements=/d' -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$(conf_24)" |
       if [ "${2:-}" = alt ]; then sed -e 's/^ap_scan=.*/ap_scan=1/'; else cat; fi |
@@ -857,6 +993,14 @@ wl_native_bin(){
   [ -x /usr/sbin/wl ] && { echo /usr/sbin/wl; return 0; }
   command -v wl >/dev/null 2>&1 && { command -v wl; return 0; }
   return 1
+}
+# Reset Broadcom bcmdhd scansuppress when tearing down the SoftAP or returning wlan0 to client Wi-Fi
+# (without clearing scansuppress 1, subsequent `iw dev wlan0 scan` fails with BCME_EPERM / -EAGAIN).
+wl_scansuppress_reset(){
+  [ ! -d "$USB_WIFI" ] || return 0
+  _wlc=$(wl_native_bin || true)
+  [ -n "$_wlc" ] || return 0
+  "$_wlc" -i wlan0 scansuppress 0 >/dev/null 2>&1 || true
 }
 # wl_ap_report: log what the chip runs with after apply_wl_ap_pre (in the same shell)
 wl_ap_report(){
@@ -894,7 +1038,7 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     if no_vht_wanted; then
       _bw=0x1; _vm=0; _lbl="20 MHz (no_vht)"
     elif ht40_only_wanted; then
-      _bw=0x3; _vm=0; _lbl="40 MHz HT40 (ch 149+153, DSRC-safe)"
+      _bw=0x3; _vm=1; _lbl="40 MHz VHT (ch 149+153, DSRC-safe)"
     else
       _bw=0x7; _vm=1; _lbl="80 MHz VHT80"
     fi
@@ -917,18 +1061,32 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     "$_wlc" -i wlan0 wme_apsd "$_apsd" >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 scansuppress 1 >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 PM 0 >/dev/null 2>&1 || true
+    "$_wlc" -i wlan0 roam_off 1 >/dev/null 2>&1 || true
+    # Gen5W_L's bcmdhd.ko (dhd_preinit_ioctls) defaults CYW88359 to bulk-OTA aggregation
+    # (ampdu_ba_wsize=64, ampdu_mpdu=48, ampdu_release=32, txbf=1, roam_off=0). Even at 8/16
+    # on 40 MHz HT40 (chanspec 149l), CYW88359's SoftAP TX A-MPDU initiator (wlc_ampdu_tx) hits
+    # 2.5-3.9 s wlc_ampdu_dotxstatus ("bail: bad ini or ba_state (-1)") -> DELBA (0x27) freezes
+    # across TID 0/4/6 on iPhone 15 Pro (#34). Note: per-BSS `ampdu_txaggr 0` alone is wiped back
+    # to `AUTO tid:0..7 status:1` when wpa_supplicant START_AP runs bcmdhd's
+    # `wl_cfg80211_bcn_bringup_ap` (WLC_DOWN -> apsta 0 -> WLC_SET_AP 1 -> WLC_UP), and cannot be
+    # re-set while the AP BSS is UP (IOVF_BSS_SET_DOWN). Therefore we also disable chip-global
+    # `ampdu_tx 0` while wlan0 is DOWN and assert `ampdu_manual_mode 1` (live-settable IOVT_BOOL,
+    # prevents CYW88359 from ever initiating outbound Car->Phone TX ADDBA sessions) while keeping
+    # inbound Phone->Car RX A-MPDU (`ampdu_rx 1`) 100% enabled for 60fps video + 48 kHz audio.
+    # This is on without ampdu_lowlat too: v1.2.105-beta6 left it to that option, and the freezes were
+    # back at once on an iPhone 15 Pro (Elantra, 260820). The receive window stays as the driver has it.
+    if ampdu_txaggr_off_wanted; then
+      "$_wlc" -i wlan0 ampdu_tx 0 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
+    else
+      "$_wlc" -i wlan0 ampdu_tx 1 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
+      "$_wlc" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
+    fi
     if [ "$_llat" = "1" ]; then
-      # Gen5W_L's bcmdhd.ko (dhd_preinit_ioctls) defaults CYW88359 to bulk-OTA aggregation
-      # (ampdu_ba_wsize=64, ampdu_mpdu=48, ampdu_release=32, txbf=1, roam_off=0). Even at 8/16
-      # on 40 MHz HT40 (chanspec 149l), CYW88359's SoftAP TX A-MPDU initiator (wlc_ampdu_tx) hits
-      # 2.5-3.9 s wlc_ampdu_dotxstatus ("bail: bad ini or ba_state (-1)") -> DELBA (0x27) freezes
-      # across TID 0/4/6 on iPhone 15 Pro (#34). Note: per-BSS `ampdu_txaggr 0` alone is wiped back
-      # to `AUTO tid:0..7 status:1` when wpa_supplicant START_AP runs bcmdhd's
-      # `wl_cfg80211_bcn_bringup_ap` (WLC_DOWN -> apsta 0 -> WLC_SET_AP 1 -> WLC_UP), and cannot be
-      # re-set while the AP BSS is UP (IOVF_BSS_SET_DOWN). Therefore we also disable chip-global
-      # `ampdu_tx 0` while wlan0 is DOWN and assert `ampdu_manual_mode 1` (live-settable IOVT_BOOL,
-      # prevents CYW88359 from ever initiating outbound Car->Phone TX ADDBA sessions) while keeping
-      # inbound Phone->Car RX A-MPDU (`ampdu_rx 1`) 100% enabled for 60fps video + 48 kHz audio.
       "$_wlc" -i wlan0 txbf 0 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 txbf_bfe_cap 0 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 txbf_bfr_cap 0 >/dev/null 2>&1 || true
@@ -936,17 +1094,6 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
       "$_wlc" -i wlan0 ampdu_ba_wsize 16 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 ampdu_mpdu 8 >/dev/null 2>&1 || true
       "$_wlc" -i wlan0 ampdu_release 8 >/dev/null 2>&1 || true
-      if ampdu_txaggr_off_wanted; then
-        "$_wlc" -i wlan0 ampdu_tx 0 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
-      else
-        "$_wlc" -i wlan0 ampdu_tx 1 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_rx 1 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
-        "$_wlc" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
-      fi
       if ampdu_tid_off_wanted; then
         for _tid in 0 1 2 3 4 5 6 7; do "$_wlc" -i wlan0 ampdu_tid "$_tid" 0 >/dev/null 2>&1 || true; done
       fi
@@ -956,7 +1103,7 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
     "$_wlc" -i wlan0 mpc 0 >/dev/null 2>&1 || true
     "$_wlc" -i wlan0 PM 0 >/dev/null 2>&1 || true
     wl "SETROAMMODE 1" >/dev/null 2>&1 || true
-    # What the chip answers is read back by wl_ap_report once the AP is on air: twelve reads here only delay it.
+    # What the chip answers is read back by wl_ap_report once the AP is on air (at boot only with diag-on): twelve reads here only delay it.
     if [ "$_is5" = "1" ]; then L "5 GHz firmware bw_cap -> $_lbl"; fi
   elif [ "$_is5" = "1" ]; then
     wl "vhtmode $_vm" >/dev/null 2>&1 || true
@@ -969,11 +1116,11 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
 # A 5 GHz attempt in the FOREGROUND with full debug output: -B daemonizes and drops stdout, which
 # is why run 8 showed no reason at all (the driver never even saw a start_ap). Full log -> stick.
 # Tighten 10.42.0.0/24 SoftAP route TCP metrics (Linux 4.1 tcp_init_metrics):
-#   - rto_min 80ms: cuts floor RTO from 200 ms -> 80 ms for faster post-scan recovery.
 #   - ssthresh 64: sets finite initial snd_ssthresh (< TCP_INFINITE_SSTHRESH) so thin-stream
-#     linear retransmit (tcp_thin_linear_timeouts) activates from the very first loss event.
+#     linear retransmit (tcp_thin_linear_timeouts) activates immediately on :5288 without raising
+#     the subnet-wide RTO floor for CarPlay :7000 H.264 TCP (#197).
 ap_route_tune(){
-  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 80ms ssthresh 64 2>/dev/null || true
+  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 ssthresh 64 2>/dev/null || true
 }
 WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>
@@ -1107,19 +1254,21 @@ chanim_apply(){
     "$_wln" -i wlan0 mpc 0 >/dev/null 2>&1 || true
     "$_wln" -i wlan0 PM 0 >/dev/null 2>&1 || true
     "$_wln" -i wlan0 scansuppress 1 >/dev/null 2>&1 || true
+    "$_wln" -i wlan0 roam_off 1 >/dev/null 2>&1 || true
+    # outbound bundling off, see apply_wl_ap_pre
+    if ampdu_txaggr_off_wanted; then
+      "$_wln" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
+      "$_wln" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
+    else
+      "$_wln" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
+      "$_wln" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
+    fi
     if ampdu_lowlat_wanted; then
       "$_wln" -i wlan0 txbf 0 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 frameburst 0 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_ba_wsize 16 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_mpdu 8 >/dev/null 2>&1 || true
       "$_wln" -i wlan0 ampdu_release 8 >/dev/null 2>&1 || true
-      if ampdu_txaggr_off_wanted; then
-        "$_wln" -i wlan0 ampdu_manual_mode 1 >/dev/null 2>&1 || true
-        "$_wln" -i wlan0 ampdu_txaggr 0 >/dev/null 2>&1 || true
-      else
-        "$_wln" -i wlan0 ampdu_manual_mode 0 >/dev/null 2>&1 || true
-        "$_wln" -i wlan0 ampdu_txaggr 1 >/dev/null 2>&1 || true
-      fi
       if ampdu_tid_off_wanted; then
         for _tid in 0 1 2 3 4 5 6 7; do "$_wln" -i wlan0 ampdu_tid "$_tid" 0 >/dev/null 2>&1 || true; done
       fi
@@ -1147,6 +1296,23 @@ radio_report(){
   chanim_wanted && L "CIM after: chanim_mode $(wl_ chanim_mode) / chanspec $(wl_ chanspec)"
   return 0
 }
+# `diag-on` is meant for a few drives, but it stayed on for good, through updates too, and costs a good part of a core
+# (car log 2026-12-30: 85 to 100 % of both busy). Called once for each start of the unit; `diag-on` again counts anew.
+DIAG_STARTS=10
+diag_count(){ starts_count diag "heavy diagnostics" diag-on diag-off; }
+# The flight recorder the same: `flight-box` on the stick left it on for good
+flight_count(){ starts_count flight_on "flight recorder" flight-box flight-off; }
+starts_count(){   # starts_count <file> <name for the log> <marker on> <marker off>
+  _dg_f="$OM/iap2/$1"
+  [ -f "$_dg_f" ] || return 0
+  _dg_n=$(tr -cd '0-9' < "$_dg_f" 2>/dev/null | cut -c1-3)
+  _dg_n=$((${_dg_n:-0} + 1))
+  if [ "$_dg_n" -gt "$DIAG_STARTS" ]; then
+    rm -f "$_dg_f"; L "$2: OFF by itself after $DIAG_STARTS starts (USB marker $3 turns it on again)"
+  else
+    echo "$_dg_n" > "$_dg_f"; L "$2: ON, start $_dg_n of $DIAG_STARTS - costs CPU, USB marker $4 ends it"
+  fi
+}
 # One line every 5 s in tmpfs ($R/iap2-chanmon.log) when diagnostics are active.
 chan_mon(){
   [ ! -d "$USB_WIFI" ] || return 0
@@ -1161,28 +1327,25 @@ chan_mon(){
   done
 }
 
-# Zero-ioctl, zero-fork check: true when Wireless Android Auto (:5288 / aa.active) or Wireless
-# CarPlay (:7000) is actively streaming so ap_keeper avoids periodic wpa_cli / bcmdhd ioctls (#61).
+# Zero-ioctl check: true when Wireless Android Auto (:5288 / aa.active) or Wireless CarPlay (:7000) is
+# actively streaming so ap_keeper avoids periodic wpa_cli / bcmdhd ioctls (#61).
+# One awk, not `while read`: the shell reads byte by byte, so every line costs some 150 system calls, and
+# closed connections stay in the table for a minute (36 of the first 40 lines in a car log of 2026-12-30,
+# from the polls of IONIQ Tools).
+PROC_NET=/proc/net
 proj_streaming(){
   [ -f "$R/aa.active" ] && return 0
-  for _tf in /proc/net/tcp /proc/net/tcp6; do
-    [ -r "$_tf" ] || continue
-    while read -r _sl _loc _rem _st _rest; do
-      [ "$_st" = "01" ] || continue
-      case "$_loc" in
-        *:1B58|*:1b58|*:14A8|*:14a8) ;;
-        *) continue ;;
-      esac
-      case "$_rem" in
-        0100007F:*|0100007f:*|00000000000000000000000001000000:*) continue ;;
-      esac
-      return 0
-    done < "$_tf"
-  done
-  return 1
+  set --                                 # awk gives up at a file that is not there
+  for _tf in "$PROC_NET/tcp" "$PROC_NET/tcp6"; do [ -r "$_tf" ] && set -- "$@" "$_tf"; done
+  [ $# -gt 0 ] || return 1
+  awk '$4 == "01" && toupper($2) ~ /:(1B58|14A8)$/ {
+      r = toupper($3)
+      if (index(r, "0100007F:") != 1 && index(r, "00000000000000000000000001000000:") != 1) { f = 1; exit }
+    } END { exit !f }' "$@" 2>/dev/null
 }
 ap_link_fast_ok(){
-  [ "$(cat /sys/class/net/wlan0/operstate 2>/dev/null)" = "up" ] && [ -n "$(ap_pids)" ]
+  _ops=""; read -r _ops < /sys/class/net/wlan0/operstate 2>/dev/null
+  [ "$_ops" = "up" ] && [ -n "$(ap_pids)" ]
 }
 
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
@@ -1266,7 +1429,8 @@ ap_keeper(){
     [ -d "$USB_WIFI" ] || { [ -n "$(sta_pids)" ] && { L "station wpa_supplicant back (pids $(sta_pids | tr '\n' ' ')) - evicting"; evict_oem_wifi; }; }
     # Note: Broadcom bcmdhd SoftAP does not support nl80211 station dump (returns -23 BCME_UNSUPPORTED
     # over PCIe, #61); only query `iw station dump` on external cfg80211 USB Wi-Fi adapters when idle.
-    if [ -d "$USB_WIFI" ] && ! proj_streaming; then
+    if proj_streaming; then _ak_live=1; else _ak_live=0; fi   # asked once a round
+    if [ -d "$USB_WIFI" ] && [ "$_ak_live" = 0 ]; then
       st_now=$(iw dev wlan0 station dump 2>/dev/null | grep -c '^Station')
       [ "${st_now:-0}" -gt 0 ] 2>/dev/null && st_ever=1
       [ "$st_now" = "$st_seen" ] || { L "stations on the AP: $st_now"; st_seen=$st_now; }
@@ -1274,12 +1438,12 @@ ap_keeper(){
         L "USB Wi-Fi: phone reported Wi-Fi join failed with 0 stations ever seen on wlan0 (silent RF)"
         usb_wifi_failed
       fi
-    elif proj_streaming; then
+    elif [ "$_ak_live" = 1 ]; then
       st_ever=1
     fi
     _on_air=0
     if [ -n "$_uw_new" ]; then :
-    elif proj_streaming && ap_link_fast_ok; then
+    elif [ "$_ak_live" = 1 ] && ap_link_fast_ok; then
       _on_air=1
     elif ap_on_air; then
       _on_air=1
@@ -1298,7 +1462,7 @@ ap_keeper(){
           [ $fails -ge 3 ] && { conf_24 > "$R/ap_conf"; L "5 GHz failed $fails times - falling back to 2.4 GHz"; fails=0; } ;;
         esac
       fi
-    elif [ ! -e "$R/ap.ready" ] && [ -s "$CONF" ] && ! bootrun_running && ! proj_streaming; then
+    elif [ ! -e "$R/ap.ready" ] && [ -s "$CONF" ] && ! bootrun_running && [ "$_ak_live" = 0 ]; then
       # It came up only after wait_ap gave up. Without the marker iap2bt never dials the phone. (While something
       # streams, _on_air is not a full check, and the radio is left alone.)
       L "AP back, later than expected: $(ap_brief)"
@@ -1325,7 +1489,7 @@ ap_keeper(){
       fi
     fi
     if [ -s "$R/pid" ] && [ -s "$CONF" ] && ! bootrun_running; then
-      bp=$(cat "$R/pid" 2>/dev/null)
+      bp=""; read -r bp < "$R/pid" 2>/dev/null
       if [ -n "$bp" ] && ! kill -0 "$bp" 2>/dev/null; then
         if [ "$bt_restarts" -lt 10 ]; then
           if [ -d "$USB_WIFI" ]; then
@@ -1592,7 +1756,10 @@ ap_finish(){
   elif ids_ready; then ap_ready_set; write_ids
   else write_ids; ap_ready_set; fi
   radio_report
-  wl_ap_report
+  # Some 15 more reads, 1.4 to 2.5 s while everything on the unit starts. Later is no better: then the phone streams, and
+  # wl must stay away from the radio (#61). collect_logs.sh reads the same values.
+  if [ "$MODE" = bootrun ] && ! diag_wanted; then L "firmware readback: left out at boot, the log collector has it (USB marker diag-on: here too)"
+  else wl_ap_report; fi
   if [ -d "$USB_WIFI" ] && cpie_wanted; then
     carplay_ie_meta
     on_5g && _cp_fl="0x0021(5G)" || _cp_fl="0x0022(2.4G)"
@@ -1679,6 +1846,7 @@ ap_down(){
   if [ -d "$USB_WIFI" ]; then
     for p in $(ap_pids); do kill "$p" 2>/dev/null; done
   fi
+  wl_scansuppress_reset
   # the AP stays (it is the owner's access path); supplicantmanager may run again
   [ -d "$USB_WIFI" ] || systemctl unmask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   ap_fw_down
@@ -2141,7 +2309,7 @@ audio_bind(){
   # Without an explicit display.conf or display_stock opt-out, default 12.3" panels (IONIQ 6/5)
   # to the wired physical dimensions (292x110 mm) so UI scale and iOS Smart Display Zoom match
   # wired CarPlay; Hyundai Inster (10.25" panel) keeps the framework's 243x91 default.
-  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.scale" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall" "$R/cpaac.dual_nav" "$R/tbt_onboard" "$R/aa.dpi" "$R/aa.reconn" "$R/aa.audio" "$R/aa.ping_log_ms"
+  rm -f "$R/cpaac.display" "$R/cpaac.margin" "$R/cpaac.alsa" "$R/cpaac.smooth" "$R/cpaac.delay" "$R/cpaac.scale" "$R/cpaac.corners" "$R/cpaac.theme" "$R/cpaac.alertpcm" "$R/cpaac.altopusall" "$R/cpaac.dual_nav" "$R/tbt_onboard" "$R/aa.dpi" "$R/aa.dhu" "$R/aa.reconn" "$R/aa.audio" "$R/aa.ping_log_ms"
   if [ -f "$OM/iap2/dual_nav" ] || [ -f /rw_data/ioniqapp/dual_nav ]; then
     : > "$R/cpaac.dual_nav"; chmod 644 "$R/cpaac.dual_nav"; chsmack -a '*' "$R/cpaac.dual_nav" 2>/dev/null
     L "dual navigation: ON (cpaac.dual_nav)"
@@ -2149,6 +2317,10 @@ audio_bind(){
   if [ -f "$OM/iap2/tbt_onboard" ] || [ -f /rw_data/ioniqapp/tbt_onboard ]; then
     : > "$R/tbt_onboard"; chmod 644 "$R/tbt_onboard"; chsmack -a '*' "$R/tbt_onboard" 2>/dev/null
     L "cluster/HUD TBT source: onboard nav (tbt_onboard)"
+  fi
+  if [ -f "$OM/iap2/aa_dhu" ]; then
+    : > "$R/aa.dhu"; chmod 644 "$R/aa.dhu"; chsmack -a '*' "$R/aa.dhu" 2>/dev/null
+    L "Android Auto car names: Google / Desktop Head Unit (aa.dhu)"
   fi
   _aadpi=""; _aadpi_src=""
   for _dpf in /rw_data/ioniqapp/aa_dpi "$OM/iap2/aa_dpi"; do
@@ -2578,9 +2750,7 @@ ap_up_saved(){
   if [ "$c" = "$R/5g-wpa_ap.conf" ]; then
     if no_vht_wanted; then
       sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c" > "$c.bw" && mv -f "$c.bw" "$c"
-    elif ht40_only_wanted; then
-      { echo "p2p_go_ht40=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
-    elif ! grep -q '^p2p_go_vht=1' "$c"; then
+    elif ! grep -q '^p2p_go_vht=1' "$c" || ! grep -q '^p2p_go_ht40=1' "$c"; then
       { echo "p2p_go_ht40=1"; echo "p2p_go_vht=1"; sed -e '/^p2p_go_ht40=/d' -e '/^p2p_go_vht=/d' "$c"; } > "$c.bw" && mv -f "$c.bw" "$c"
     fi
     _sf=$(sed -n 's/^[[:space:]]*frequency=\([0-9]*\).*/\1/p' "$c" | head -1)
@@ -2655,7 +2825,7 @@ dlt_capture(){
 # appends every new message of the newest 2 trace files to iap2-dlt-live.log every 15 s, minus the
 # known noise, tracking the last message index per file (dlt-convert numbers each file from 0).
 # AppProjection's UDP/TCP sockets now (local port, remote, state), one line - the receiver's timing,
-# keepalive, event, screen and audio ports while a session runs (dltkeeper, every 15 s)
+# keepalive, event, screen and audio ports while a session runs (dltkeeper, every 60 s)
 ap_sockets(){
   p=$(pidof AppProjection 2>/dev/null | awk '{print $1}'); [ -n "$p" ] || return 0
   ino=$(ls -l /proc/$p/fd 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr '\n' ' ')
@@ -2686,15 +2856,19 @@ wav_copy(){
     mkdir -p "$OM/audio" && cp "$w" "$t.new" && mv "$t.new" "$t"
   done
 }
+DLTDIR=/log_data/dltlog; DLTWAIT=60
 dlt_keeper(){
   st=$R/dlt.idx; : > "$st"; : > "$DLTLIVE"; : > "$OM/iap2-sockets.log"
   command -v dlt-convert >/dev/null 2>&1 || exit 0
   _dk_out=$DLTLIVE
   while :; do
     if [ "$_dk_out" = "$DLTLIVE" ] && [ "$(wc -c < "$DLTLIVE" 2>/dev/null || echo 0)" -gt 41943040 ]; then echo "=== dlt keeper: 40 MB cap reached, log stopped ===" >> "$DLTLIVE"; _dk_out=/dev/null; fi
-    files=$(ls -t /log_data/dltlog/*.dlt 2>/dev/null | head -2)
+    files=$(ls -t "$DLTDIR"/*.dlt 2>/dev/null | head -4)
     for f in $(ls -tr $files 2>/dev/null); do
-      k=$(basename "$f"); last=$(K=$k awk '$1==ENVIRON["K"]{v=$2} END{print v}' "$st")
+      # Each round converts a file from its beginning: not the ones that are finished and already read
+      k=$(basename "$f"); sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+      [ "$(K=$k awk '$1==ENVIRON["K"]{v=$3} END{print v}' "$st")" = "$sz" ] && continue
+      last=$(K=$k awk '$1==ENVIRON["K"]{v=$2} END{print v}' "$st")
       dlt-convert -a "$f" 2>/dev/null | LAST=${last:--1} MAXF=$R/dlt.max awk '
         BEGIN{l=ENVIRON["LAST"]+0; m=l; on=0}
         $1 ~ /^[0-9]+$/ && $2 ~ /^20[0-9][0-9]\// {on=($1+0>l); if($1+0>m)m=$1+0}
@@ -2706,12 +2880,12 @@ dlt_keeper(){
         END{if (h != "") print h > ENVIRON["EVRAW"]}' \
         | grep -a -v -E ' MANG (ExSL|DAB-|WTD-|LMA-|CLOC|TMSS|TMSG|TMSM|SYS-) |debugCANFrame|onCAN_data|Unprocessed CAN|slot_VCRM|not allowed before SETUP' >> "$_dk_out"
       ev_soc
-      m=$(cat "$R/dlt.max" 2>/dev/null); grep -v "^$k " "$st" > "$st.n" 2>/dev/null; echo "$k ${m:--1}" >> "$st.n"; mv "$st.n" "$st"
+      m=$(cat "$R/dlt.max" 2>/dev/null); grep -v "^$k " "$st" > "$st.n" 2>/dev/null; echo "$k ${m:--1} $sz" >> "$st.n"; mv "$st.n" "$st"
     done
     ap_sockets >> "$OM/iap2-sockets.log" 2>/dev/null
     wav_copy
     cp "$CPAACLOG" "$OM/cpaac-live.log" 2>/dev/null   # survives a reboot: screenDisplay/playout lines
-    sleep 15
+    sleep "$DLTWAIT"
   done
 }
 
@@ -2746,6 +2920,35 @@ append_extra_boot(){
   chmod 600 "$CONF" 2>/dev/null || true
 }
 
+# Hyundai's screens come in three themes and a car uses one: "-gui:1" (new2.0), 2 (genesis) or 3 (eco3.0) in the command
+# line of its apps. The launcher waits for the binds below, so only that theme is laid over, and all three until it is
+# known. Taking them away again always goes through all.
+GUI_CODE=$OM/iap2/vehicle_gui
+bind_themes(){   # sets BIND_THEMES, without a process
+  _gc=""
+  [ ! -r "$GUI_CODE" ] || read -r _gc < "$GUI_CODE" || true
+  case "$_gc" in
+    1) BIND_THEMES="new2.0" ;;
+    2) BIND_THEMES="genesis" ;;
+    3) BIND_THEMES="eco3.0" ;;
+    *) BIND_THEMES="eco3.0 new2.0 genesis" ;;
+  esac
+}
+gui_code(){
+  for _gp in $(pidof AppHomeScreen 2>/dev/null) $(pidof ApplicationManager 2>/dev/null); do
+    _gv=$({ tr '\0' '\n' < "/proc/$_gp/cmdline"; } 2>/dev/null | sed -n 's/^-gui:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)
+    [ -z "$_gv" ] || { echo "$_gv"; return 0; }
+  done
+}
+theme_learn(){   # late in a boot, when Hyundai's apps run: for the next one
+  _gn=$(gui_code); _gc=""
+  [ ! -r "$GUI_CODE" ] || read -r _gc < "$GUI_CODE" || true
+  [ -n "$_gn" ] && [ "$_gn" != "$_gc" ] || return 0
+  echo "$_gn" > "$GUI_CODE.n" 2>/dev/null && mv -f "$GUI_CODE.n" "$GUI_CODE" 2>/dev/null || return 0
+  L "theme of the car: ${_gc:-unknown} -> $_gn"
+  popup_bind; bt_ui_bind   # another theme than the one laid over at this boot
+}
+
 # Cosmetic UI bind-mount (RAM-only, reversible): switch the stock Phone Projection popup strings
 # from wired-only to the OEM "via an approved USB cable or wirelessly" translations (all 26 languages).
 POPUP_XML=/app/share/SystemPopup/popup/noti_popup.xml
@@ -2759,7 +2962,8 @@ popup_bind(){
       mount --bind "$R/noti_popup.xml" "$POPUP_XML" 2>/dev/null && L "popup UI: wireless Phone Projection text bound" || true
     fi
   fi
-  for th in eco3.0 new2.0 genesis; do
+  bind_themes
+  for th in $BIND_THEMES; do
     pf="/app/share/SystemPopup/qml_$th/typeB.qml"
     [ -f "$pf" ] || continue
     grep -q " $pf " /proc/mounts 2>/dev/null && continue
@@ -2796,7 +3000,8 @@ bt_ui_bind(){
     both) _dp="" ;;
     *)    _dp="ios" ;;
   esac
-  for th in eco3.0 new2.0 genesis; do
+  bind_themes
+  for th in $BIND_THEMES; do
     f="/app/share/BluetoothHMI/qml/$th/Component/General_Visual_Item.qml"
     [ -f "$f" ] || continue
     grep -q " $f " /proc/mounts 2>/dev/null && continue
@@ -2888,13 +3093,24 @@ start_flight_watch(){
   [ -f "$fw" ] || return 0
   fp=$(cat "$R/flightwatch.pid" 2>/dev/null)
   [ -n "$fp" ] && kill -0 "$fp" 2>/dev/null && return 0
-  setsid sh "$fw" < /dev/null > /dev/null 2>&1 &
-  L "flight recorder watcher started (pid $!)"
+  # Its first snapshot takes some 120 processes, and at 40 s the unit is still starting. With diag-on the start is what
+  # we want to see. The one that waits has the script's name in its command line, so ap_down finds it like the watcher.
+  _fw_wait=0
+  if ! diag_wanted; then
+    _fw_up=90; { read -r _fw_up _ < "${UPTIME_FILE:-/proc/uptime}"; } 2>/dev/null
+    _fw_wait=$((90 - ${_fw_up%%.*})); [ "$_fw_wait" -gt 0 ] || _fw_wait=0
+  fi
+  setsid sh -c 'sleep "$1"; exec sh "$0"' "$fw" "$_fw_wait" < /dev/null > /dev/null 2>&1 &
+  echo $! > "$R/flightwatch.pid"
+  L "flight recorder watcher started (pid $!, after $_fw_wait s)"
 }
 
 if [ -d "$USB_WIFI" ] && { [ "$MODE" = usbboot ] || [ "$MODE" = on ]; }; then
   if [ "$MODE" = usbboot ]; then UP=1; LOG=$BOOTLOG; rotate_boot_history; fi
   : > "$LOG"
+  [ "$MODE" != usbboot ] || { diag_count; flight_count; }
+  max20037_replay_log
+  max20037_sdp_apply
   if usb_start; then
     [ "$MODE" = usbboot ] && exit 0
     finish DONE "USB Wi-Fi ready"
@@ -2956,6 +3172,8 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   UP=1; LOG=$BOOTLOG; : > "$LOG"
   L "==== start at boot: early part (before AppProjection and vbtd start)  build $VBTD_PATCHED_SHA  version $ADDIO_VERSION ===="
   R_ "  own smack label: $(cat /proc/self/attr/current 2>/dev/null) (the unit runs it as _, like Run from USB), work dir $B"
+  diag_count
+  flight_count
   # wired baseline: bind the log-only shim before AppProjection starts, no AP (overnight test)
   if [ -f "$OM/iap2/wiredboot" ]; then
     n=$(trial_read "$TRIAL")
@@ -3080,6 +3298,7 @@ connect_early=20"
   evict_oem_wifi
   if [ "${USB_EARLY:-0}" = 1 ]; then
     # USB adapter present at boot (usb_enter boot): its driver instead of bcmdhd
+    max20037_sdp_apply
     sh "$USB_WIFI/usb-wifi.sh" load "$AP_COUNTRY" >> "$LOG" 2>&1 || { L "USB Wi-Fi: driver load or binding failed"; trial_write "$TRIAL.failed" 1; usb_wifi_failed; vs_wait; exit 1; }
   else
     [ -e /sys/class/net/wlan0 ] || load_wifi
@@ -3121,6 +3340,7 @@ connect_early=20"
   fi
   [ -f "$OM/iap2/once" ] && { rm -f "$OM/iap2/once"; L "one-shot boot: bridge applied early once (autostart untouched)"; }
   cp "$0" "$B/iap2_bridge.sh" 2>/dev/null
+  theme_learn
   start_flight_watch
   if diag_wanted; then
     setsid sh "$B/iap2_bridge.sh" dltkeeper < /dev/null > /dev/null 2>&1 &
@@ -3271,6 +3491,8 @@ reload-ap)
       fi
       [ ! -d "$USB_WIFI" ] || start_ap_keeper
     fi
+  else
+    wl_scansuppress_reset
   fi
   exit 0
   ;;

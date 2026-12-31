@@ -17,7 +17,7 @@
 #   enable-ap      enable autostart + reset trial -> reboot to wireless CarPlay AP
 #   collect        copy logs + system diagnostics to collected/ and diag/ (no reboot)
 #   collect-keep   same as collect, stays armed across inserts
-#   flight-box     persistent crash/disconnect blackbox: dumps past + live logs to flight-logs/ & keeps watcher running (no reboot)
+#   flight-box     persistent crash/disconnect blackbox: dumps past + live logs to flight-logs/ & keeps watcher running for 10 starts (no reboot)
 #   flight-off     stop and remove the in-drive flight recorder watcher (no reboot)
 #   finalize       reset audio config to compiled defaults, re-arm autostart, dump state
 #   diag-on/off    enable/disable heavy DLT/channel/shim diagnostics (off by default)
@@ -32,6 +32,7 @@
 #   dock-bottom    CarPlay dock at the bottom of the screen (iOS shows the climate there); same rules
 #   dock-default   back to the stock dock
 #   rhd-right/left/auto  force CarPlay right-hand drive (dock right), left-hand drive (dock left), or auto (default)
+#   max20037-sdp-on/off  experimental (USB Wi-Fi only): switch front port MAX20037 from BC1.2 CDP (0x4c) to SDP (0x0c) + 1 s VBUS cycle at boot (off by default)
 #   frames-on/off  live exact-frame playout timeline toggle (default: on)
 #   delay-on/off   live snd_pcm_delay EMA smoothing toggle (default: 500 ms)
 #   aa-precond-on/off  live: battery preconditioning on the way to a fast charger in Google Maps / Apple Maps EV Routing (default: off)
@@ -41,10 +42,14 @@
 #   display-stock  opt into framework 243x91 default on 12.3" panels -> reboot
 #   aa-dpi-<80..400> / aa-dpi (file with N)  live Android Auto display DPI override (e.g. aa-dpi-160)
 #   aa-dpi-stock / aa-dpi-default / aa-dpi-off  restore stock Android Auto DPI (240) -> live reconnect
+#   aa-dhu-on/off  experimental: report the car to Android Auto as Google's Desktop Head Unit, for official parked apps
+#                  (YouTube, Layby) while stationary; driving restrictions are not touched (off by default; kept across
+#                  boots) -> live reconnect.
 #   corners-on     live: ask the phone for a square CarPlay picture, no black rounded corners (cornerMasks)
 #   corners-viewarea / corners-mask  live: the same plus a view area / plus the phone's mask feature
 #   corners-off    live: back to the phone's own rounded corners (default)
 #   probe-wifi     read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
+#   ampdu-default  built-in Wi-Fi back to its defaults after ampdu-lowlat, ampdu-stock or ampdu-txaggr-on -> reboot
 #   reboot         reboot the head unit cleanly (no pinhole)
 
 usb_root=$1
@@ -151,21 +156,28 @@ open_smack() {
 	chmod 666 "$1" 2>/dev/null
 	chsmack -a '*' "$1" 2>/dev/null
 }
+# Is this file the marker (any case, also with ".txt")? basename and tr for every file and marker were some 3000 processes
+# for a stick with nothing to do, 2 minutes in the car while CarPlay connects: only a name in capitals needs them.
+is_marker() {	# <file> <marker>
+	_im_b=${1##*/}
+	case "$_im_b" in "$2"|"$2.txt") return 0 ;; esac
+	[ ${#_im_b} -eq ${#2} ] || [ ${#_im_b} -eq $((${#2} + 4)) ] || return 1
+	case "$_im_b" in *.[tT][xX][tT]) ;; *.*) return 1 ;; esac
+	case "$_im_b" in *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) ;; *) return 1 ;; esac
+	_im_b=$(printf '%s' "$_im_b" | tr 'A-Z' 'a-z')
+	[ "$_im_b" = "$2" ] || [ "$_im_b" = "$2.txt" ]
+}
 find_marker() {
-	_fm_want=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 	for _fm_f in "$usb_root"/*; do
-		[ -f "$_fm_f" ] || continue
-		_fm_b=$(basename "$_fm_f" | tr 'A-Z' 'a-z')
-		if [ "$_fm_b" = "$_fm_want" ] || [ "$_fm_b" = "${_fm_want}.txt" ]; then
-			printf '%s\n' "$_fm_f"
-			return 0
-		fi
+		is_marker "$_fm_f" "$1" && [ -f "$_fm_f" ] || continue
+		printf '%s\n' "$_fm_f"
+		return 0
 	done
 	return 1
 }
-has_marker() { [ -n "$(find_marker "$1")" ]; }
+has_marker() { find_marker "$1" > /dev/null; }
 # All markers, except those for the flight recorder itself.
-MARKERS="deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on aa-precond-on aa-precond-off swrc-swap-on swrc-swap-off dual-nav-on dual-nav-off tbt-onboard tbt-phone aa-dpi-stock aa-dpi-default aa-dpi-off aa-dpi disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster vs-radio vs-radio-read vs-radio-off pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-either theme-dark theme-light rhd-right rhd-left rhd-auto chanim-off chanim-on clear-smooth corners-maskonly delay-off delay-on finalize frames-off frames-on lang-de lang-en lang-es lang-fr lang-it lang-pl lang-sk lang-sv lang-tr logs margin-off margin-on rt-off rt-on smooth-max15 smooth-max3 smooth-max6 smooth-off lane-release lane-off lane-warn lane-assist lane-info"
+MARKERS="deploy deploy-all mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on aa-precond-on aa-precond-off swrc-swap-on swrc-swap-off tune-up-next tune-up-prev tune-off dual-nav-on dual-nav-off tbt-onboard tbt-phone aa-dpi-stock aa-dpi-default aa-dpi-off aa-dpi aa-dhu-on aa-dhu-off disable-ap enable-ap wiredboot wireless diag-on diag-off alertpcm-on alertpcm-off altopus48-on altopus48-off ht40-on ht40-off vht80-on vht80-off no-vht vht-on band-24 band-5 apsd-on apsd-off ampdu-stock ampdu-lowlat ampdu-default ampdu-txaggr-on ampdu-txaggr-off p2p-on p2p-off max20037-sdp-on max20037-sdp-off sniff-on sniff-off vs-on vs-off vs-classic vs-apps vs-ultra dock-bottom dock-default cmd-temp cmd-all cmd-off probe-wifi hud-demo capture-cluster vs-radio vs-radio-read vs-radio-off pull-libs set-display clear-display display-stock corners-on corners-viewarea corners-mask corners-off theme-vehicle theme-sensor theme-either theme-dark theme-light rhd-right rhd-left rhd-auto chanim-off chanim-on clear-smooth corners-maskonly delay-off delay-on finalize frames-off frames-on lang-de lang-en lang-es lang-fr lang-it lang-pl lang-sk lang-sv lang-tr logs margin-off margin-on rt-off rt-on smooth-max15 smooth-max3 smooth-max6 smooth-off lane-release lane-off lane-warn lane-assist lane-info"
 # Windows hides ".txt", so a file made as "diag-on" is often "diag-on.txt". Many markers are looked up by their exact
 # name; give them that one.
 plain_markers() {
@@ -223,11 +235,8 @@ install_end() {	# <exit status>
 }
 
 consume_marker() {
-	_cm_want=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
 	for _cm_f in "$usb_root"/*; do
-		[ -f "$_cm_f" ] || continue
-		_cm_b=$(basename "$_cm_f" | tr 'A-Z' 'a-z')
-		if [ "$_cm_b" = "$_cm_want" ] || [ "$_cm_b" = "${_cm_want}.txt" ]; then
+		if is_marker "$_cm_f" "$1" && [ -f "$_cm_f" ]; then
 			mv -f "$_cm_f" "$usb_root/$1.done" 2>/dev/null || rm -f "$_cm_f" 2>/dev/null || true
 			if [ -f "$_cm_f" ]; then
 				MARKER_RO=1
@@ -493,7 +502,44 @@ if [ -f "$usb_root/pull-libs" ]; then
 fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
+has_other_control_marker() {
+	for _om in $MARKERS; do
+		case "$_om" in collect|collect-keep|logs) continue ;; esac
+		has_marker "$_om" && return 0
+	done
+	for _om in "$usb_root"/aa-dpi-[0-9]* "$usb_root"/aa-precond-soc-[0-9]*; do
+		case "$_om" in *.done) ;; *) [ -f "$_om" ] && return 0 ;; esac
+	done
+	return 1
+}
+
+_want_collect=0
 if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has_marker deploy && ! has_marker deploy-all; then
+	_want_collect=1
+	if ! has_marker collect && ! has_marker logs; then
+		_ckf=$(find_marker collect-keep || true)
+		_ck_val=""
+		[ -n "$_ckf" ] && _ck_val=$(tr -d '\r\n ' < "$_ckf" 2>/dev/null || true)
+		# Armed by an install, not by a person: a stick that stays in the car is not a request at every start,
+		# when CarPlay connects and the unit is busy anyway. Put in later, it is.
+		if [ "$_ck_val" = "auto-post-deploy" ] || [ "$_ck_val" = "auto" ]; then
+			[ "$_ck_val" = "auto" ] || printf 'auto\n' > "$_ckf" 2>/dev/null || true
+			_ck_val="auto"
+			_up_s=$(awk '{print int($1)}' "${UPTIME_FILE:-/proc/uptime}" 2>/dev/null || echo 999)
+			case "$_up_s" in ''|*[!0-9]*) _up_s=999 ;; esac
+			if [ "$_up_s" -lt 75 ]; then
+				log "collect: skipped, the stick was in while the car started (uptime ${_up_s}s < 75s; collect-keep stays armed)"
+				usb_fsync "$_ckf" "$usb_root/CONTROL.log" "$usb_root"
+				_want_collect=0
+				has_other_control_marker || _did_marker=1
+			fi
+		fi
+		if [ "$_want_collect" = 1 ] && [ "$_ck_val" = "auto" ] && has_other_control_marker; then
+			_want_collect=0
+		fi
+	fi
+fi
+if [ "$_want_collect" = 1 ]; then
 	usb_export_lock || true
 	_collector=""; _collect_bad=0
 	if [ -f "$usb_root/scripts/collect_logs.sh" ]; then
@@ -569,6 +615,8 @@ if ( has_marker collect || has_marker logs || has_marker collect-keep ) && ! has
 			echo "== display override =="; ls -l /rw_data/om/iap2/display.conf /rw_data/om/iap2/display_stock 2>&1; cat /rw_data/om/iap2/display.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.display 2>&1
 			echo "== display corners =="; cat /rw_data/om/iap2/corners.conf 2>&1; echo "-- staged --"; cat /run/iap2bt/cpaac.corners 2>&1; grep -a 'corners:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
 			echo "== aa dpi =="; ls -l /rw_data/ioniqapp/aa_dpi /rw_data/om/iap2/aa_dpi /run/iap2bt/aa.dpi 2>&1; cat /rw_data/ioniqapp/aa_dpi /rw_data/om/iap2/aa_dpi /run/iap2bt/aa.dpi 2>&1; grep -a 'aaw-dpi:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
+			echo "== aa dhu =="; ls -l /rw_data/om/iap2/aa_dhu /run/iap2bt/aa.dhu 2>&1; grep 'aaw-dhu:' /run/iap2bt/cpaac.log 2>/dev/null | tail -3
+			echo "== tune key =="; cat /rw_data/ioniqapp/tunekey_mode /rw_data/om/iap2/tunekey_mode 2>/dev/null; grep 'tune:' /run/iap2bt/cpaac.log 2>/dev/null | tail -5
 			echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
 			echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
 			echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
@@ -701,6 +749,26 @@ if has_marker swrc-swap-on || has_marker swrc-swap-off; then
 	end_unless_deploy
 fi
 
+if has_marker tune-up-next || has_marker tune-up-prev || has_marker tune-off; then
+	if has_marker tune-off; then
+		rm -f /rw_data/om/iap2/tunekey_mode /rw_data/ioniqapp/tunekey_mode
+		log "tune-key: off (live in <=1 s, no reboot)"
+	else
+		_tm="up_next"
+		has_marker tune-up-prev && _tm="up_prev"
+		mkdir -p /rw_data/om/iap2
+		printf '%s\n' "$_tm" > /rw_data/om/iap2/tunekey_mode
+		open_smack /rw_data/om/iap2/tunekey_mode
+		if [ -d /rw_data/ioniqapp ]; then
+			printf '%s\n' "$_tm" > /rw_data/ioniqapp/tunekey_mode
+			open_smack /rw_data/ioniqapp/tunekey_mode
+		fi
+		log "tune-key: $_tm (live in <=1 s, no reboot)"
+	fi
+	consume_marker tune-up-next; consume_marker tune-up-prev; consume_marker tune-off
+	end_unless_deploy
+fi
+
 if has_marker dual-nav-on || has_marker dual-nav-off; then
 	if has_marker dual-nav-on; then
 		mkdir -p /rw_data/om/iap2 /run/iap2bt
@@ -795,6 +863,22 @@ if [ -n "$_aadpi_action" ]; then
 	if [ -n "$_aadpi_dyn" ] && [ -f "$_aadpi_dyn" ]; then
 		mv "$_aadpi_dyn" "${_aadpi_dyn}.done" 2>/dev/null || rm -f "$_aadpi_dyn" 2>/dev/null || true
 	fi
+	end_unless_deploy
+fi
+
+# Android Auto: the names of Google's Desktop Head Unit instead of the car's (vendor/aawireless.c)
+if has_marker aa-dhu-on || has_marker aa-dhu-off; then
+	if has_marker aa-dhu-off; then
+		rm -f /rw_data/om/iap2/aa_dhu /run/iap2bt/aa.dhu
+		log "aa-dhu: off (live wireless AA reconnect triggered)"
+	else
+		mkdir -p /rw_data/om/iap2
+		: > /rw_data/om/iap2/aa_dhu; open_smack /rw_data/om/iap2/aa_dhu
+		if [ -d /run/iap2bt ]; then : > /run/iap2bt/aa.dhu; open_smack /run/iap2bt/aa.dhu; fi
+		log "aa-dhu: on (live wireless AA reconnect triggered)"
+	fi
+	if [ -d /run/iap2bt ]; then echo dhu > /run/iap2bt/aa.reconn; open_smack /run/iap2bt/aa.reconn; fi
+	consume_marker aa-dhu-on; consume_marker aa-dhu-off
 	end_unless_deploy
 fi
 
@@ -927,7 +1011,7 @@ if [ -f "$usb_root/smooth-off" ] || [ -f "$usb_root/smooth-max3" ] || [ -f "$usb
 fi
 
 if [ -f "$usb_root/margin-off" ] || [ -f "$usb_root/margin-on" ]; then
-	if [ -f "$usb_root/margin-off" ]; then MV=0; else MV=40; fi
+	if [ -f "$usb_root/margin-off" ]; then MV=0; else MV=300; fi	# 300: the default in cpaac.c
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
 	printf 'extra_ms=%s\n' "$MV" > /rw_data/om/iap2/margin.conf
 	printf 'extra_ms=%s\n' "$MV" > /run/iap2bt/cpaac.margin
@@ -1306,7 +1390,7 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	if [ ! -f "$usb_root/iap2/alertpcm" ] && [ -z "${_alertpcm_now:-}" ]; then
 		rm -f /rw_data/om/iap2/alertpcm /run/iap2bt/cpaac.alertpcm
 	fi
-	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_on lane_default smooth.conf delay.conf scale.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on alertpcm altopus48 altopusall no_aa_ev aa_audio.conf aa_ping_log_ms model_ssid vspi.bplist; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_on lane_default smooth.conf delay.conf scale.conf corners.conf theme.conf nohudshim ht40 vht80 no_vht band_24 apsd_on p2p_on max20037_sdp alertpcm altopus48 altopusall no_aa_ev aa_audio.conf aa_ping_log_ms model_ssid vspi.bplist; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -1335,12 +1419,15 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	fi
 	if has_marker apsd-on; then : > /rw_data/om/iap2/apsd_on; open_smack /rw_data/om/iap2/apsd_on; consume_marker apsd-on; log "apsd-on with deploy"; fi
 	if has_marker apsd-off; then rm -f /rw_data/om/iap2/apsd_on; consume_marker apsd-off; log "apsd-off with deploy"; fi
-	if has_marker ampdu-stock; then : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-stock; log "ampdu-stock with deploy (bulk 48/64 A-MPDU & TXBF)"; fi
-	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (low-latency RX A-MPDU + TX A-MPDU off)"; fi
+	if has_marker ampdu-stock; then rm -f /rw_data/om/iap2/ampdu_lowlat; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-stock; log "ampdu-stock with deploy (bulk 48/64 A-MPDU & TXBF)"; fi
+	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; : > /rw_data/om/iap2/ampdu_lowlat; open_smack /rw_data/om/iap2/ampdu_lowlat; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (opt-in low-latency RX A-MPDU + TX A-MPDU off)"; fi
+	if has_marker ampdu-default; then rm -f /rw_data/om/iap2/ampdu_lowlat /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-default; log "ampdu-default with deploy (ampdu-lowlat, ampdu-stock and ampdu-txaggr-on are off)"; fi
 	if has_marker ampdu-txaggr-on; then : > /rw_data/om/iap2/ampdu_txaggr_on; open_smack /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-on; log "ampdu-txaggr-on with deploy"; fi
 	if has_marker ampdu-txaggr-off; then rm -f /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-off; log "ampdu-txaggr-off with deploy"; fi
 	if has_marker p2p-on; then : > /rw_data/om/iap2/p2p_on; open_smack /rw_data/om/iap2/p2p_on; consume_marker p2p-on; log "p2p-on with deploy"; fi
 	if has_marker p2p-off; then rm -f /rw_data/om/iap2/p2p_on; consume_marker p2p-off; log "p2p-off with deploy"; fi
+	if has_marker max20037-sdp-on; then : > /rw_data/om/iap2/max20037_sdp; open_smack /rw_data/om/iap2/max20037_sdp; consume_marker max20037-sdp-on; log "max20037-sdp-on with deploy (USB Wi-Fi SDP 0x0c + VBUS cycle at boot)"; fi
+	if has_marker max20037-sdp-off; then rm -f /rw_data/om/iap2/max20037_sdp; consume_marker max20037-sdp-off; log "max20037-sdp-off with deploy (restored stock MAX20037 CDP)"; fi
 	if [ -f "$usb_root/vs-classic" ]; then rm -f /rw_data/om/iap2/vs_ultra /rw_data/om/iap2/vs_apps; : > /rw_data/om/iap2/vs_classic; open_smack /rw_data/om/iap2/vs_classic; mv "$usb_root/vs-classic" "$usb_root/vs-classic.done"; log "vs-classic with deploy (Classic CarPlay Climate & Car Page)"; fi
 	if [ -f "$usb_root/vs-apps" ]; then rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_ultra; : > /rw_data/om/iap2/vs_apps; open_smack /rw_data/om/iap2/vs_apps; mv "$usb_root/vs-apps" "$usb_root/vs-apps.done"; log "vs-apps with deploy (CarPlay Apps 'Ultra Light' mode)"; fi
 	if [ -f "$usb_root/vs-ultra" ]; then rm -f /rw_data/om/iap2/vs_classic /rw_data/om/iap2/vs_apps; : > /rw_data/om/iap2/vs_ultra; open_smack /rw_data/om/iap2/vs_ultra; mv "$usb_root/vs-ultra" "$usb_root/vs-ultra.done"; log "vs-ultra with deploy (Experimental CarPlay Ultra theme)"; fi
@@ -1448,9 +1535,10 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	fi
 	consume_marker deploy
 	consume_marker deploy-all
-	printf '1\n' > "$usb_root/collect"
+	rm -f "$usb_root/collect" "$usb_root/collect.txt" 2>/dev/null || true
+	printf 'auto-post-deploy\n' > "$usb_root/collect-keep"
 	rm -f "$_dep_run"
-	log "deploy done - rebooting (collect armed for next insert)"
+	log "deploy done - rebooting (collect-keep armed for future inserts)"
 	[ "${MARKER_RO:-0}" = "1" ] || install_popup done
 	reboot_hu
 	exit 0
@@ -1543,7 +1631,7 @@ if has_marker chanim-on; then
 fi
 
 if has_marker ht40-on; then
-	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/vht80; : > /rw_data/om/iap2/ht40; open_smack /rw_data/om/iap2/ht40
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/vht80 /rw_data/om/iap2/no_vht; : > /rw_data/om/iap2/ht40; open_smack /rw_data/om/iap2/ht40
 	consume_marker ht40-on
 	log "ht40-on: 5 GHz AP pinned to 40 MHz HT40 (ch 149+153, clear of 5.8 GHz DSRC) - rebooting"
 	reboot_hu; exit 0
@@ -1557,7 +1645,7 @@ if has_marker ht40-off; then
 fi
 
 if has_marker vht80-on; then
-	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ht40; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ht40 /rw_data/om/iap2/no_vht; : > /rw_data/om/iap2/vht80; open_smack /rw_data/om/iap2/vht80
 	consume_marker vht80-on
 	log "vht80-on: 5 GHz AP pinned to 80 MHz VHT80 (ch 149/80) - rebooting"
 	reboot_hu; exit 0
@@ -1613,17 +1701,38 @@ if has_marker apsd-off; then
 	reboot_hu; exit 0
 fi
 
+if has_marker max20037-sdp-on; then
+	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/max20037_sdp; open_smack /rw_data/om/iap2/max20037_sdp
+	consume_marker max20037-sdp-on
+	log "max20037-sdp-on: enabled experimental MAX20037 SDP (0x0c) + VBUS cycle for direct-plugged USB Wi-Fi - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker max20037-sdp-off; then
+	rm -f /rw_data/om/iap2/max20037_sdp
+	consume_marker max20037-sdp-off
+	log "max20037-sdp-off: disabled MAX20037 SDP reconfiguration (back to stock CDP) - rebooting"
+	reboot_hu; exit 0
+fi
+
 if has_marker ampdu-stock; then
-	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ampdu_lowlat; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock
 	consume_marker ampdu-stock
 	log "ampdu-stock: Broadcom A-MPDU/TXBF restored to bulk firmware defaults (48/64, txbf=1) - rebooting"
 	reboot_hu; exit 0
 fi
 
 if has_marker ampdu-lowlat; then
-	rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; : > /rw_data/om/iap2/ampdu_lowlat; open_smack /rw_data/om/iap2/ampdu_lowlat
 	consume_marker ampdu-lowlat
-	log "ampdu-lowlat: Broadcom low-latency projection profile enabled (default: ampdu_txaggr=0, ampdu_rxaggr=1, 8/16, txbf=0) - rebooting"
+	log "ampdu-lowlat: Broadcom opt-in low-latency projection profile enabled (ampdu_txaggr=0, ampdu_rxaggr=1, 8/16, txbf=0) - rebooting"
+	reboot_hu; exit 0
+fi
+
+if has_marker ampdu-default; then
+	rm -f /rw_data/om/iap2/ampdu_lowlat /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on
+	consume_marker ampdu-default
+	log "ampdu-default: ampdu-lowlat, ampdu-stock and ampdu-txaggr-on are off - rebooting"
 	reboot_hu; exit 0
 fi
 

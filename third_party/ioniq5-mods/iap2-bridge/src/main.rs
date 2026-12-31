@@ -15,6 +15,7 @@
 mod aa;
 mod car_consumption;
 mod conf;
+mod cpuline;
 mod dhcpd;
 mod ev;
 mod fifo;
@@ -795,7 +796,7 @@ async fn dump_objects(conn: &Connection, objs: &[vbtd::Obj]) {
         if o.has("SendData") || o.has("ConnectSPP") {
             for a in ["getLocalUUIDAttribute", "getRemoteUUIDAttribute", "getDeviceAttribute",
                       "getStatusAttribute", "getServiceNameAttribute", "getInterfaceNameAttribute",
-                      "getAddressAttribute", "getNameAttribute", "getConnectedAttribute"] {
+                      "getAddressAttribute", "getAliasAttribute", "getNameAttribute", "getConnectedAttribute"] {
                 if o.has(a) {
                     log!("      {a} = {:?}", vbtd::attr(conn, o, a).await);
                 }
@@ -906,6 +907,24 @@ fn sanitize_phone_name(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Prefer vbtd's `getAliasAttribute` (always present on Gen5W_L `org.bluez.Device.Device.v2_0`),
+/// falling back to `getNameAttribute` if `Alias` is missing/empty or just echoes the raw MAC.
+fn pick_device_display_name(alias: Option<&str>, name: Option<&str>, mac: &str) -> String {
+    let clean_alias = alias.map(sanitize_phone_name).filter(|s| !s.is_empty());
+    let clean_name = name.map(sanitize_phone_name).filter(|s| !s.is_empty());
+    if let Some(a) = &clean_alias {
+        if !mac_eq(a, mac) {
+            return a.clone();
+        }
+    }
+    if let Some(n) = clean_name {
+        if !mac_eq(&n, mac) {
+            return n;
+        }
+    }
+    clean_alias.unwrap_or_else(|| mac.to_string())
 }
 
 fn select_next_phone(
@@ -1119,7 +1138,7 @@ fn spawn_aa_nav_reader(sock_path: &str, tx: mpsc::UnboundedSender<String>) {
     }
     log!("hud(aa): listening on {path} for Android Auto navigation updates");
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 32768];
         loop {
             match sock.recv(&mut buf).await {
                 Ok(n) if n > 0 => {
@@ -2523,6 +2542,17 @@ async fn run(mut c: conf::Conf) {
         std::process::exit(1);
     }
     state("adapter_found");
+    // vbtd keeps what an iap2bt that has ended was listening on and has room for only a few: after two
+    // CarPlay stop/start rounds every ListenSPP was refused with 13 until the next reboot (car log
+    // 2026-12-30). So what an earlier one left in this vbtd is given back first; at boot there is none.
+    let mut spp_left = SppLeft::load(SPP_LEFT_FILE);
+    for a in &adapters {
+        for (uuid, name) in &c.listen {
+            if spp_left.has(relisten.listening_on, uuid, &a.path) {
+                stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+            }
+        }
+    }
     for (uuid, name) in &c.listen {
         for a in &adapters {
             // vbtd only refuses a repeat while an earlier call is still in flight (5 s), and it
@@ -2536,8 +2566,20 @@ async fn run(mut c: conf::Conf) {
                 }
                 if r == Ok(0) {
                     state(&format!("listen_ok {name}"));
+                    spp_left.add(relisten.listening_on, uuid, &a.path);
                     listened_ok = true;
                     break;
+                }
+                if r == Ok(SPP_REFUSED) {
+                    // only this service: the ones before it have just been registered
+                    if attempt == 20 {
+                        stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+                    } else if attempt >= 40 && spp_left.has(relisten.listening_on, uuid, &a.path) {
+                        log!("ListenSPP({uuid}, {name}) on {}: refused, but this vbtd still listens for an earlier iap2bt - going on with that", a.path);
+                        state(&format!("listen_kept {name}"));
+                        listened_ok = true;
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -2843,6 +2885,18 @@ async fn run(mut c: conf::Conf) {
             if wired_cp_now {
                 log!("wired USB CarPlay active (ncm0/wired.active) - pausing wireless CarPlay Bluetooth bringup");
                 bt_watch.cancel_pending();
+                let had_wireless_cp = session.is_some() || tun.is_some() || vbtd_cp_proj_mac.is_some();
+                if let Some(mut old_tun) = tun.take() {
+                    let _ = old_tun.shutdown().await;
+                }
+                tun_at = None;
+                if session.take().is_some() || had_wireless_cp {
+                    log!("wired USB CarPlay active - tearing down active/mid-bringup wireless CarPlay session");
+                    hud.end("wired USB CarPlay active");
+                    np.reset();
+                    let _ = aa::request_ctrl_disconnect(&c.cp_ctrl_sock, "CarPlay").await;
+                    set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
+                }
             } else {
                 log!("wired USB CarPlay ended - resuming wireless CarPlay Bluetooth bringup");
             }
@@ -2888,6 +2942,11 @@ async fn run(mut c: conf::Conf) {
                     "daemon shutting down",
                 )
                 .await;
+                for a in &adapters {
+                    for (uuid, name) in &c.listen {
+                        stop_listening(&conn, a, uuid, name, &mut spp_left).await;
+                    }
+                }
                 state("shutdown");
                 return;
             }
@@ -3457,6 +3516,12 @@ async fn run(mut c: conf::Conf) {
                         if let Err(e) = wr.write_all(&d).await {
                             log!("tunnel: link input closed: {e}");
                             tun = None;
+                            // `tun` is gone, so neither the task's own end nor Up::End cleans up after this
+                            if let Some(line) = tun_frames.flush(Instant::now()) {
+                                log!("{line}");
+                            }
+                            state("tunnel_end");
+                            hud.end("the CarPlay tunnel link closed");
                             resyncs = 0;
                             dropped_idle = 0;
                             set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
@@ -3855,14 +3920,21 @@ async fn run(mut c: conf::Conf) {
                             if mac.is_empty() {
                                 continue;
                             }
-                            let name = if d.has("getNameAttribute") {
+                            let alias_attr = if d.has("getAliasAttribute") {
+                                vbtd::attr(&conn, d, "getAliasAttribute").await
+                            } else {
+                                None
+                            };
+                            let name_attr = if d.has("getNameAttribute") {
                                 vbtd::attr(&conn, d, "getNameAttribute").await
                             } else {
                                 None
-                            }
-                            .map(|s| sanitize_phone_name(&s))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| mac.clone());
+                            };
+                            let name = pick_device_display_name(
+                                alias_attr.as_deref(),
+                                name_attr.as_deref(),
+                                &mac,
+                            );
                             let connected = d.has("getConnectedAttribute")
                                 && vbtd::attr_bool(&conn, d, "getConnectedAttribute").await
                                     == Some(true);
@@ -4084,7 +4156,7 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             _ = hud_tick.tick() => {
-                hud.tick();
+                hud.tick_with_session(tun.is_some());
                 if c.mode.has_carplay()
                     && session.is_some()
                     && tun.is_none()
@@ -4145,6 +4217,7 @@ async fn run(mut c: conf::Conf) {
                                                     "vbtd restart: ListenSPP({uuid}, {name}) on {} ok (round {}, attempt {attempt})",
                                                     a.path, relisten.rounds
                                                 );
+                                                spp_left.add(Some(cur_pid), uuid, &a.path);
                                                 relisten.done.push(key);
                                                 break;
                                             }
@@ -5212,6 +5285,59 @@ impl CarPlayRan {
 
 /// Registering our SPP services again after vbtd restarted. Its D-Bus objects appear seconds after the
 /// process, so one try is not enough: until every service listens, the guard tick tries again.
+/// What ListenSPP answers when vbtd has no room for another listener.
+const SPP_REFUSED: i32 = 13;
+const SPP_LEFT_FILE: &str = "/run/iap2bt/spp.listening";
+
+/// Which services were registered with which vbtd ("pid uuid path" per line), so that the next iap2bt
+/// knows them. A new vbtd has another pid and none of them.
+struct SppLeft {
+    file: String,
+    lines: Vec<String>,
+}
+
+impl SppLeft {
+    fn load(file: &str) -> Self {
+        let lines = std::fs::read_to_string(file).unwrap_or_default().lines().map(str::to_string).collect();
+        Self { file: file.to_string(), lines }
+    }
+
+    fn has(&self, pid: Option<u32>, uuid: &str, path: &str) -> bool {
+        pid.is_some_and(|p| self.lines.contains(&format!("{p} {uuid} {path}")))
+    }
+
+    fn add(&mut self, pid: Option<u32>, uuid: &str, path: &str) {
+        let Some(p) = pid else { return };
+        self.lines.retain(|l| l.starts_with(&format!("{p} ")));
+        let line = format!("{p} {uuid} {path}");
+        if !self.lines.contains(&line) {
+            self.lines.push(line);
+        }
+        self.save();
+    }
+
+    fn remove(&mut self, uuid: &str, path: &str) {
+        self.lines.retain(|l| !l.ends_with(&format!(" {uuid} {path}")));
+        self.save();
+    }
+
+    fn save(&self) {
+        let _ = std::fs::write(&self.file, self.lines.join("\n") + "\n");
+    }
+}
+
+/// Gives a listener back to vbtd, which frees it only for the same uuid and name as in ListenSPP (else 13). A vbtd that refuses is as before.
+async fn stop_listening(conn: &Connection, a: &vbtd::Obj, uuid: &str, name: &str, left: &mut SppLeft) {
+    if !a.has("StopListenSPP") {
+        return;
+    }
+    let r = vbtd::call_i32_timeout(conn, a, "StopListenSPP", &(uuid, name), Duration::from_millis(400)).await;
+    log!("StopListenSPP({uuid}, {name}) on {}: {r:?}", a.path);
+    if r == Ok(0) {
+        left.remove(uuid, &a.path);
+    }
+}
+
 struct VbtdRelisten {
     listening_on: Option<u32>,
     trying: Option<u32>,
@@ -5374,7 +5500,10 @@ async fn main() {
     let _ = CONF.set(c.clone());
 
     match mode {
-        "run" => run(c).await,
+        "run" => {
+            tokio::spawn(cpuline::run());
+            run(c).await
+        }
         "mfi-test" => drop(open_mfi(&c)),
         "hud-demo" => {
             let mut hud = hud::Hud::new_for_car(&c.hud_tty, &c.hud_profile, c.detected_name.as_deref().unwrap_or(""));
@@ -5477,6 +5606,29 @@ mod tests {
         assert_eq!(at(Some("02:00:00:00:00:0A")), Duration::from_millis(BT_KNOWN_DELAY_MS));
         assert_eq!(at(Some("02:00:00:00:00:0B")), Duration::from_secs(1), "another phone");
         assert_eq!(at(None), Duration::from_secs(1), "hotspot not up or phone not known");
+    }
+
+    #[test]
+    fn listeners_of_an_earlier_iap2bt_are_known_only_for_the_same_vbtd() {
+        let path = std::env::temp_dir().join(format!("iap2bt-spp-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        let mut l = SppLeft::load(file);
+        assert!(!l.has(Some(100), "A", "/lge1"));
+        l.add(Some(100), "A", "/lge1");
+        l.add(Some(100), "A", "/lge1");
+        l.add(Some(100), "B", "/lge1");
+        let next = SppLeft::load(file);
+        assert_eq!(next.lines.len(), 2);
+        assert!(next.has(Some(100), "A", "/lge1") && next.has(Some(100), "B", "/lge1"));
+        assert!(!next.has(Some(100), "C", "/lge1") && !next.has(Some(101), "A", "/lge1") && !next.has(None, "A", "/lge1"));
+        // given back: only that one is forgotten
+        l.remove("A", "/lge1");
+        assert!(!l.has(Some(100), "A", "/lge1") && l.has(Some(100), "B", "/lge1"));
+        // vbtd restarted: what the old one listened on is gone
+        l.add(Some(101), "A", "/lge1");
+        let next = SppLeft::load(file);
+        assert!(next.has(Some(101), "A", "/lge1") && !next.has(Some(100), "B", "/lge1"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -6769,7 +6921,7 @@ mod tests {
     fn switch_next_phone_selection_and_http_format() {
         use super::{
             NextPhoneOutcome, PairedPhone, format_switch_next_reply, is_switch_next_req,
-            sanitize_phone_name, select_next_phone,
+            pick_device_display_name, sanitize_phone_name, select_next_phone,
         };
 
         assert!(is_switch_next_req("GET /switch-next HTTP/1.1\r\nHost: 127.0.0.1:7099\r\n\r\n"));
@@ -6778,6 +6930,18 @@ mod tests {
         assert!(!is_switch_next_req("GET /connect HTTP/1.1\r\n"));
 
         assert_eq!(sanitize_phone_name(" Alice's\tiPhone\r\n "), "Alice's iPhone");
+        assert_eq!(
+            pick_device_display_name(Some("Jargen's\tiPhone"), None, "40:89:C2:AA:BB:CC"),
+            "Jargen's iPhone"
+        );
+        assert_eq!(
+            pick_device_display_name(Some("40-89-C2-AA-BB-CC"), Some("Pixel 9"), "40:89:C2:AA:BB:CC"),
+            "Pixel 9"
+        );
+        assert_eq!(
+            pick_device_display_name(None, None, "40:89:C2:AA:BB:CC"),
+            "40:89:C2:AA:BB:CC"
+        );
 
         let a = PairedPhone {
             mac: "11:22:33:44:55:AA".to_string(),

@@ -26,7 +26,7 @@ awk '/^\/\* ---- Minimal bounds-checked Protobuf wire reader\/writer ---- \*\// 
      on { print }
      /^\/\* ---- end of Issue #149 AA Split-Screen sync ---- \*\// { exit }' "$SRC" > "$TMP/split.inc"
 
-for sym in 'aaw_sdr_scan_has_1080p(' 'aaw_split_mismatch_should_bounce('; do
+for sym in 'aaw_sdr_scan_has_1080p(' 'aaw_split_mismatch_should_bounce(' 'pcl_aa_split_read_with('; do
 	grep -qF "$sym" "$TMP/split.inc" || fail "missing $sym in extracted split.inc"
 done
 
@@ -60,6 +60,29 @@ cat > "$TMP/t.c" <<'E2'
 #include <string.h>
 
 #include "split.inc"
+
+static const char *test_pcl_user0 = NULL;
+static const char *test_pcl_drv = NULL;
+static const char *test_pcl_user_drv = NULL;
+
+static int mock_pcl_read(unsigned int ldbid, const char *key,
+			 unsigned int user_no, unsigned int seat_no,
+			 unsigned char *buf, unsigned int buf_sz)
+{
+	const char *val = NULL;
+	if (ldbid != 0 || seat_no != 0 || !key || !buf || buf_sz == 0) return -1;
+	if (strcmp(key, "APP_SETTING_PROFILE_CURRENT_DRIVER") == 0 && user_no == 0) {
+		val = test_pcl_drv;
+	} else if (strcmp(key, "APP_SETTING_CONNECTIVITY_ANDROID_AUTO_SS") == 0) {
+		val = (user_no == 0) ? test_pcl_user0 : test_pcl_user_drv;
+	}
+	if (!val) return -1;
+	size_t n = strlen(val);
+	if (n >= buf_sz) n = buf_sz - 1;
+	memcpy(buf, val, n);
+	buf[n] = '\0';
+	return (int)n;
+}
 
 static void put_u32(PbBuf *b, uint32_t field, uint64_t val)
 {
@@ -181,6 +204,17 @@ int main(void)
 	assert(aaw_split_mismatch_should_bounce(1, -1, &u_last, &u_bounced) == 0);
 	assert(aaw_split_mismatch_should_bounce(-1, 1, &u_last, &u_bounced) == 0);
 	assert(u_last == 1 && u_bounced == -1);
+
+	/* 8. PCL user_no=0 primary lookup (matches AppProjection 0x609d6) + per-driver fallback */
+	assert(pcl_aa_split_read_with(NULL) == -1);
+	test_pcl_user0 = "1"; test_pcl_drv = "1"; test_pcl_user_drv = NULL;
+	assert(pcl_aa_split_read_with(mock_pcl_read) == 1);
+	test_pcl_user0 = "0"; test_pcl_drv = "2"; test_pcl_user_drv = "1";
+	assert(pcl_aa_split_read_with(mock_pcl_read) == 0);
+	test_pcl_user0 = NULL; test_pcl_drv = "2"; test_pcl_user_drv = "1";
+	assert(pcl_aa_split_read_with(mock_pcl_read) == 1);
+	test_pcl_user0 = NULL; test_pcl_drv = "2"; test_pcl_user_drv = NULL;
+	assert(pcl_aa_split_read_with(mock_pcl_read) == -1);
 
 	printf("aa-split: all tests passed\n");
 	return 0;

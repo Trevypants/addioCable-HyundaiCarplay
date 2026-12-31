@@ -240,11 +240,33 @@ static int diag_enabled(void) { return access(DIAG_FLAG, F_OK) == 0; }
  *     session so HTTPHeader_AddFieldF keeps stock AirTunes/320.17.6 and iap2bt stands down on
  *     Bluetooth instead of colliding with wired USB CarPlay. */
 #define WIRED_ACTIVE_FLAG CPAAC_RUNDIR "/wired.active"
+#ifndef WIRED_NCM0_CARRIER_PATH
+#define WIRED_NCM0_CARRIER_PATH "/sys/class/net/ncm0/carrier"
+#endif
 static uintptr_t g_wired_info_tid;
 static int g_wired_active;
+static int g_session_wireless;
 static int session_is_wireless(void *session);
 static void mark_wired_session(void *session, int write_flag);
 static void clear_wired_session(void *session, const char *why);
+static int wired_ncm0_up(void)
+{
+	int fd = open(WIRED_NCM0_CARRIER_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char c = 0;
+	ssize_t n = read(fd, &c, 1);
+	close(fd);
+	return n == 1 && c == '1';
+}
+static int wired_active_now(void)
+{
+	if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE)) return 1;
+	return wired_ncm0_up();
+}
+static int wired_passthrough_now(void)
+{
+	return wired_active_now() && !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
+}
 static int in_wired_info(void)
 {
 	uintptr_t tid = __atomic_load_n(&g_wired_info_tid, __ATOMIC_ACQUIRE);
@@ -1018,7 +1040,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 	static TxtSetFn real;
 	if (!real) real = (TxtSetFn)next("TXTRecordSetValue");
 	if (!real) return -65540;	/* kDNSServiceErr_BadParam */
-	if (!key || disabled()) return real(txt, key, len, value);
+	if (!key || disabled() || wired_passthrough_now()) return real(txt, key, len, value);
 	if (strcmp(key, "deviceid") == 0 && len == 17 && value && memcmp(value, "00:00:00:00:00:00", 17) == 0) {
 		char buf[256] = {0}, dev[18];
 		int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
@@ -2906,6 +2928,26 @@ static void end_tracked_session(void *session, const char *why)
 			g_ultra_rapid_fails = 0;
 			g_corners_rapid_fails = 0;
 			g_vs_rapid_fails = 0;
+			/* Two short sessions (a phone carried past the car, Wi-Fi flapping) must not cost the climate page
+			 * and the dock until the next boot: after one that lasted, the next session has them again. Once:
+			 * a phone they really break would fail again after every good session. */
+			static int offered_again;
+			if (dur >= 60000.0 && !offered_again && __atomic_exchange_n(&g_vs_backoff, 0, __ATOMIC_ACQ_REL)) {
+				offered_again = 1;
+				__atomic_store_n(&g_corners_backoff, 0, __ATOMIC_RELEASE);	/* set along with it */
+				L("session guard: a session lasted %.0f s - climate and dock are offered again from the next one", dur / 1000.0);
+			}
+			/* The same for Ultra: a phone that was silent twice while it connected is not without Ultra until the
+			 * next boot. Once; two short sessions bring Classic back as before (#75). Not when the phone is back
+			 * already (its new key kept above): that connection has begun as Classic. */
+			static int ultra_again;
+			if (dur >= 60000.0 && !ultra_again && !was_ultra && rel_pairing && ultra_backoff_active()) {
+				ultra_again = 1;
+				__atomic_store_n(&g_ultra_backoff_file_written, 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_ultra_backoff, 0, __ATOMIC_RELEASE);
+				(void)unlink(ULTRA_BACKOFF_FLAG);	/* last: iap2bt and iap2vs go by the file */
+				L("ultra: a Classic session lasted %.0f s - Ultra is offered once more from the next one", dur / 1000.0);
+			}
 		}
 	}
 	if (ended) {
@@ -3390,6 +3432,9 @@ static void *g_untake_promoted_priv;
 static int g_saw_screen_controller;
 static double g_last_untake_or_requi_ms;
 static int g_requi_skip_logged;
+static int g_car_borrows;	/* screen borrows of the car since the phone connected that are still open */
+static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
+enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
 static double g_untake_sent_ms;	/* when AppProjection, or RequestUI for it, last gave the phone the screen */
 static int64_t g_want_seen_ms;	/* when poll_screen_wanted() last saw a request for CarPlay, 0 = never */
 
@@ -3401,6 +3446,7 @@ static void cpaac_reset_screen_take_state(void)
 	g_last_untake_or_requi_ms = 0.0;
 	g_untake_sent_ms = 0.0;
 	g_requi_skip_logged = 0;
+	g_car_borrows = 0;
 	pthread_mutex_unlock(&g_mode_mu);
 }
 
@@ -3449,6 +3495,13 @@ EXPORT int32_t _Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30
 		if (mc->main_audio.type == 1) __atomic_add_fetch(&g_audio_takes, 1, __ATOMIC_ACQ_REL);
 		if (mc->screen.type >= 1 && mc->screen.type <= 4)
 			L("screen: the car %s the screen (it was with the %s)", what[mc->screen.type], screen_owner(cur_screen));
+		if (mc->screen.type == 1 || mc->screen.type >= 3) {
+			pthread_mutex_lock(&g_mode_mu);
+			if (mc->screen.type == 1) g_car_borrows = 0;
+			else if (mc->screen.type == 3) g_car_borrows++;
+			else if (mc->screen.type == 4 && g_car_borrows > 0) g_car_borrows--;
+			pthread_mutex_unlock(&g_mode_mu);
+		}
 		if (mc->screen.type == 2 || mc->screen.type == 4) {
 			/* Screen=Untake (2) or Screen=Unborrow (4): releasing screen to CarPlay (controller) */
 			is_screen_release = 1;
@@ -3495,6 +3548,18 @@ static int may_promote(void *priv, double now, double last)
 	return last > 0.0 && now - last >= (seen > 0.0 ? 1500.0 : 15000.0);
 }
 
+/* A borrow that nobody gives back. The start screen borrows the screen before the phone is there. If the phone then
+ * connects while it is up, libCarPlayAppFramework counts that borrow (handleSessionCopyProperty 0x16958: count = 1),
+ * the confirm screen borrows once more, and AppProjection gives back only one. Untake does not end a borrow, so the
+ * phone gets the screen on paper only (screen accessory, permScreen controller) and sends no picture, until the car
+ * takes the screen after its rollback 10 s later: a take ends all borrows, here and on the phone (IONIQ 5, 260128,
+ * at each start where the phone was faster than Home). So do that take at once, with the values the car uses.
+ * Only if every borrow since the phone connected was given back, and no camera or start screen is in front. */
+static int leftover_borrow(int32_t count)	/* under g_mode_mu */
+{
+	return count > 0 && g_car_borrows == 0 && __atomic_load_n(&g_screen, __ATOMIC_ACQUIRE) != SCR_PASSING;
+}
+
 EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 	void *priv, const char *in_url)
 {
@@ -3513,7 +3578,7 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		int32_t cur_screen = *(const int32_t *)((const unsigned char *)priv + 0x1f0);
 		int wireless = sess != NULL && session_is_wireless(sess);	/* takes g_sess_mu, so before g_mode_mu */
 		double now = mono_ms();
-		int need_untake = 0, log_skip = 0;
+		int need_untake = 0, need_take = 0, log_skip = 0;
 		double since_ms = 0.0;
 		pthread_mutex_lock(&g_mode_mu);
 		double prev_ms = g_last_untake_or_requi_ms;
@@ -3522,6 +3587,8 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 			g_saw_screen_controller = 1;
 			g_untake_promoted_priv = NULL;
 			g_requi_skip_logged = 0;
+		} else if (wireless && leftover_borrow(scr_borrow_cnt)) {
+			need_take = 1;
 		} else if (wireless && scr_borrow_cnt <= 0) {
 			since_ms = (prev_ms > 0.0 && now >= prev_ms) ? (now - prev_ms) : 0.0;
 			if (may_promote(priv, now, prev_ms)) {
@@ -3537,9 +3604,23 @@ EXPORT int32_t _Z28CarPlayAppFrameworkRequestUIP26CarPlayAppFrameworkPrivatePKc(
 		}
 		pthread_mutex_unlock(&g_mode_mu);
 
-		if (need_untake) {
-			if (!real_cm)
-				real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if ((need_untake || need_take) && !real_cm)
+			real_cm = (CpChangeModesFn)next("_Z30CarPlayAppFrameworkChangeModesP26CarPlayAppFrameworkPrivate30CarPlayAppFrameworkModeChanges");
+		if (need_take) {
+			if (real_cm) {
+				CpFrameworkModeChanges mc;
+				memset(&mc, 0, sizeof mc);
+				mc.screen.type = 1; /* kAirPlayTransferType_Take, as AppProjection sends it after a rollback */
+				mc.screen.priority = 500;
+				mc.screen.take_constraint = 500;
+				mc.screen.borrow_constraint = 100;
+				mc.screen.borrow_id._M_p = mc.screen.borrow_id._M_local_buf;
+				mc.main_audio.borrow_id._M_p = mc.main_audio.borrow_id._M_local_buf;
+				int32_t cm_rc = real_cm(priv, &mc);
+				L("requestUI: %d borrow(s) of the screen left over from the start of the car - ended with ChangeModes(Screen=Take) -> %d",
+				  (int)scr_borrow_cnt, (int)cm_rc);
+			}
+		} else if (need_untake) {
 			if (real_cm) {
 				CpFrameworkModeChanges mc;
 				memset(&mc, 0, sizeof mc);
@@ -3619,8 +3700,6 @@ static struct {			/* only cp_ctrl_thread uses it */
 	double since;
 	char url[24];
 } g_requi;
-enum { SCR_UNKNOWN, SCR_NORMAL, SCR_PASSING };
-static int g_screen;	/* SCR_PASSING = a camera or the start screen, which goes away without the driver */
 
 enum { WANT_NONE, WANT_CARPLAY, WANT_HOME, WANT_CAMERA, WANT_START, WANT_OTHER, WANT_ROLLBACK };
 
@@ -3665,7 +3744,7 @@ static void requi_screen(int e, double now)
 		L("requi: the driver went to another screen - '%s' dropped", g_requi.url);
 		g_requi.pending = 0;
 	}
-	g_screen = passing ? SCR_PASSING : SCR_NORMAL;
+	__atomic_store_n(&g_screen, passing ? SCR_PASSING : SCR_NORMAL, __ATOMIC_RELEASE);
 }
 
 static void want_event(int e, double now, long at, int with_phone)
@@ -4380,6 +4459,226 @@ EXPORT int32_t _Z36CarPlayAppFrameworkSetRightHandDriveP26CarPlayAppFrameworkPri
 			maybe_schedule_rhd_reconnect(priv, "SetRightHandDrive");
 	}
 	return real(priv, rhd);
+}
+
+/* ---- Console TUNE switch remap in CarPlay & Android Auto (ioniqApp#128) ---- */
+#ifndef TUNEKEY_MODE_A
+#define TUNEKEY_MODE_A "/rw_data/ioniqapp/tunekey_mode"
+#endif
+#ifndef TUNEKEY_MODE_B
+#define TUNEKEY_MODE_B "/rw_data/om/iap2/tunekey_mode"
+#endif
+#ifndef TUNEKEY_CACHE_MS
+#define TUNEKEY_CACHE_MS 1000.0
+#endif
+
+enum {
+	TUNE_OFF     = 0,
+	TUNE_UP_NEXT = 1,
+	TUNE_UP_PREV = 2
+};
+
+extern void aaw_ensure_tune_got_hook(void);
+
+static pthread_key_t g_tune_pp_key;
+static pthread_once_t g_tune_pp_key_once = PTHREAD_ONCE_INIT;
+static int g_tune_pp_key_ok;
+static void tune_pp_key_init(void) { g_tune_pp_key_ok = (pthread_key_create(&g_tune_pp_key, NULL) == 0); }
+static int tune_pp_tl_get(void)
+{
+	pthread_once(&g_tune_pp_key_once, tune_pp_key_init);
+	return g_tune_pp_key_ok && pthread_getspecific(g_tune_pp_key) != NULL;
+}
+static void tune_pp_tl_set(int on)
+{
+	pthread_once(&g_tune_pp_key_once, tune_pp_key_init);
+	if (g_tune_pp_key_ok) pthread_setspecific(g_tune_pp_key, on ? (void *)(uintptr_t)1 : NULL);
+}
+static int g_tune_pp_held;
+static int g_tune_pp_aa_held;
+
+static struct {
+	pthread_mutex_t mu;
+	int init;
+	int mode;
+	double last_ms;
+} g_tunekey_cfg = { PTHREAD_MUTEX_INITIALIZER, 0, TUNE_OFF, 0.0 };
+
+static int tunekey_parse_mode(const char *buf)
+{
+	if (!buf) return TUNE_OFF;
+	while (*buf == ' ' || *buf == '\t' || *buf == '\r' || *buf == '\n') buf++;
+	char tok[24];
+	size_t n = 0;
+	while (buf[n] && buf[n] != ' ' && buf[n] != '\t' && buf[n] != '\r' && buf[n] != '\n' && n + 1 < sizeof tok) {
+		char c = buf[n];
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		tok[n++] = c;
+	}
+	tok[n] = '\0';
+	if (strcmp(tok, "up_next") == 0 || strcmp(tok, "1") == 0 || strcmp(tok, "on") == 0)
+		return TUNE_UP_NEXT;
+	if (strcmp(tok, "up_prev") == 0 || strcmp(tok, "2") == 0)
+		return TUNE_UP_PREV;
+	return TUNE_OFF;
+}
+
+static int tunekey_read_file(const char *path)
+{
+	if (!path || !path[0]) return -1;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	char buf[32];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n < 0) return TUNE_OFF;
+	buf[n] = '\0';
+	return tunekey_parse_mode(buf);
+}
+
+static int tunekey_mode_get(void)
+{
+	double now = mono_ms();
+	pthread_mutex_lock(&g_tunekey_cfg.mu);
+	if (!g_tunekey_cfg.init || (now - g_tunekey_cfg.last_ms) >= TUNEKEY_CACHE_MS) {
+		g_tunekey_cfg.last_ms = now;
+		pthread_mutex_unlock(&g_tunekey_cfg.mu);
+		int m = tunekey_read_file(TUNEKEY_MODE_A);
+		if (m < 0) m = tunekey_read_file(TUNEKEY_MODE_B);
+		if (m < 0) m = TUNE_OFF;
+		pthread_mutex_lock(&g_tunekey_cfg.mu);
+		g_tunekey_cfg.mode = m;
+		g_tunekey_cfg.init = 1;
+	}
+	int res = g_tunekey_cfg.mode;
+	pthread_mutex_unlock(&g_tunekey_cfg.mu);
+	return res;
+}
+
+int cpaac_tune_rewrite_aa_key(unsigned int *keycode, int action)
+{
+	if (!keycode || *keycode != 0x57u) return 0;
+	int tl = tune_pp_tl_get();
+	int held = __atomic_load_n(&g_tune_pp_aa_held, __ATOMIC_ACQUIRE);
+	if (!tl && !held) return 0;
+	if (action == 0) {
+		__atomic_store_n(&g_tune_pp_aa_held, 1, __ATOMIC_RELEASE);
+		*keycode = 0x55u;	/* KEYCODE_MEDIA_PLAY_PAUSE (85) */
+		return 1;
+	}
+	if (action == 1) {
+		__atomic_store_n(&g_tune_pp_aa_held, 0, __ATOMIC_RELEASE);
+		*keycode = 0x55u;
+		return 1;
+	}
+	return 0;
+}
+
+typedef int32_t (*CpPostBtnFn)(void *priv, unsigned char *buf, unsigned long len);
+
+EXPORT int32_t _Z29CarPlayAppFrameworkPostButtonP26CarPlayAppFrameworkPrivatePhm(
+	void *priv, unsigned char *buf, unsigned long len)
+{
+	static CpPostBtnFn real;
+	if (!real)
+		real = (CpPostBtnFn)next("_Z29CarPlayAppFrameworkPostButtonP26CarPlayAppFrameworkPrivatePhm");
+	if (!real) return ERR_PARAM;
+	if (!disabled() && tune_pp_tl_get() && buf && len == 1 && buf[0] == 0x02u) {
+		unsigned char pp = 0x08u;	/* HID Consumer Play/Pause 0xCD in stock 33B + 36B + 38B descriptors */
+		return real(priv, &pp, 1);
+	}
+	return real(priv, buf, len);
+}
+
+typedef struct {
+	const void *data;
+	const char *name;
+} QGenArg;
+
+typedef _Bool (*QMetaInvokeFn)(
+	void *obj, const char *member, int conn_type,
+	QGenArg ret,
+	QGenArg v0, QGenArg v1, QGenArg v2, QGenArg v3, QGenArg v4,
+	QGenArg v5, QGenArg v6, QGenArg v7, QGenArg v8, QGenArg v9);
+
+EXPORT _Bool _ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_(
+	void *obj, const char *member, int conn_type,
+	QGenArg ret,
+	QGenArg v0, QGenArg v1, QGenArg v2, QGenArg v3, QGenArg v4,
+	QGenArg v5, QGenArg v6, QGenArg v7, QGenArg v8, QGenArg v9)
+{
+	static QMetaInvokeFn real;
+	if (!real) {
+		real = (QMetaInvokeFn)next(
+			"_ZN11QMetaObject12invokeMethodEP7QObjectPKcN2Qt14ConnectionTypeE22QGenericReturnArgument16QGenericArgumentS7_S7_S7_S7_S7_S7_S7_S7_S7_");
+	}
+	if (!real) return 0;
+
+	if (member && strcmp(member, "faceplatekey") == 0 &&
+	    v0.data && v1.data &&
+	    v0.name && strcmp(v0.name, "int") == 0 &&
+	    v1.name && strcmp(v1.name, "int") == 0) {
+		int key = *(const int *)v0.data;
+		if ((key == 0x13A || key == 0x13B) && !disabled()) {
+			int status = *(const int *)v1.data;
+			int held = __atomic_load_n(&g_tune_pp_held, __ATOMIC_ACQUIRE);
+			int mode = tunekey_mode_get();
+
+			if (key == 0x13A && mode != TUNE_OFF) {
+				int is_up = (status > 0 && status <= 0x7F);
+				int is_down = (status < 0 || (status >= 0x80 && status <= 0xFF));
+				if (!is_up && !is_down) return 1;	/* suppress OSD_UNSUPPORTED_ACTION */
+				int mapped_key = (mode == TUNE_UP_NEXT)
+					? (is_up ? 0x138 : 0x137)
+					: (is_up ? 0x137 : 0x138);
+				int st_down = 1, st_up = 2;
+				QGenArg mv0 = { &mapped_key, "int" };
+				QGenArg mv1_down = { &st_down, "int" };
+				QGenArg mv1_up   = { &st_up,   "int" };
+				static int logged_13a;
+				if (logged_13a < 20) {
+					logged_13a++;
+					L("tune: 0x13a status=%d -> key=0x%x (press+rel)", status, mapped_key);
+				}
+				_Bool r1 = real(obj, member, conn_type, ret, mv0, mv1_down, v2, v3, v4, v5, v6, v7, v8, v9);
+				_Bool r2 = real(obj, member, conn_type, ret, mv0, mv1_up,   v2, v3, v4, v5, v6, v7, v8, v9);
+				return r1 && r2;
+			}
+
+			if (key == 0x13B && (mode != TUNE_OFF || (held && (status == 2 || status == 4 || status < 0)))) {
+				aaw_ensure_tune_got_hook();
+				int k_next = 0x138;
+				QGenArg mv0 = { &k_next, "int" };
+				if (status == 1 && mode != TUNE_OFF) {
+					int st_down = 1;
+					QGenArg mv1 = { &st_down, "int" };
+					static int logged_13b;
+					if (logged_13b < 20) {
+						logged_13b++;
+						L("tune: 0x13b press -> play/pause (via 0x138 guard)");
+					}
+					__atomic_store_n(&g_tune_pp_held, 1, __ATOMIC_RELEASE);
+					tune_pp_tl_set(1);
+					_Bool r = real(obj, member, conn_type, ret, mv0, mv1, v2, v3, v4, v5, v6, v7, v8, v9);
+					tune_pp_tl_set(0);
+					return r;
+				}
+				if (status == 2 || (held && (status == 4 || status < 0))) {
+					int st_up = 2;
+					QGenArg mv1 = { &st_up, "int" };
+					__atomic_store_n(&g_tune_pp_held, 0, __ATOMIC_RELEASE);
+					tune_pp_tl_set(1);
+					_Bool r = real(obj, member, conn_type, ret, mv0, mv1, v2, v3, v4, v5, v6, v7, v8, v9);
+					tune_pp_tl_set(0);
+					__atomic_store_n(&g_tune_pp_aa_held, 0, __ATOMIC_RELEASE);
+					return r;
+				}
+				return 1;	/* suppress status==3 repeat/hold & OSD_UNSUPPORTED_ACTION */
+			}
+		}
+	}
+
+	return real(obj, member, conn_type, ret, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
 }
 
 /* the phone's SETUP requests (session, then streams) and the receiver's replies, for comparing
@@ -5643,8 +5942,7 @@ __attribute__((visibility("hidden"), used)) const char *srv_arg(const char *name
 {
 	resolve_addf_real();
 	if (g_srcvers[0] && name && fmt && strcmp(name, "Server") == 0 && strcmp(fmt, "AirTunes/%s") == 0 && !disabled()) {
-		if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE))
+		if (wired_passthrough_now())
 			return arg;
 		static int said;
 		if (!said++) L("RTSP Server header: AirTunes/%s -> AirTunes/%s", arg ? arg : "?", g_srcvers);
@@ -6386,7 +6684,7 @@ EXPORT int32_t _AudioStreamSetProperty(void *stream, const void *prop, const voi
 	static StreamSetFn real;
 	if (!real) real = (StreamSetFn)next("_AudioStreamSetProperty");
 	if (!real) return ERR_FORMAT;
-	if (audio_disabled() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
+	if (audio_disabled() || wired_passthrough_now() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
 	int64_t (*get)(const void *, int32_t *) = (int64_t (*)(const void *, int32_t *))dlsym(RTLD_DEFAULT, "CFGetInt64");
 	void *(*mk)(int64_t) = (void *(*)(int64_t))dlsym(RTLD_DEFAULT, "CFNumberCreateInt64");
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
@@ -6617,7 +6915,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	static int known = -1;
 	if (!real) real = (ReadFn)next("AirPlayReceiverSessionReadAudio");
 	if (!real) return ERR_PARAM;
-	if (__atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {
+	if (type == 102 && __atomic_exchange_n(&g_playout_reset, 0, __ATOMIC_ACQ_REL)) {	/* P is the 102 stream's */
 		memset(&P, 0, sizeof P);
 	}
 	uint32_t used = sample_time;
@@ -6681,12 +6979,18 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 	uint32_t frames = (uint32_t)(len / bpf);
 	double now = mono_ms();
 	int32_t latency = (int32_t)AT(s, 0x1a10), rtp_ofs = (int32_t)AT(s, 0x394);
+	static const void *with_margin;	/* the stream that has the margin, and its latency then */
+	static uint32_t with_latency;
 	if (session != P.session) {
 		long extra_ms = 300;
 		(void)conf_get(MARGIN_CONF, "extra_ms", &extra_ms);
-		if (!off && extra_ms > 0) {
-			uint32_t add = (uint32_t)((double)extra_ms * rate / 1000.0);
-			uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10);
+		/* The end of any other session starts the measuring over too (g_playout_reset): the stream that
+		 * plays on has its margin already. */
+		uint32_t add = extra_ms > 0 ? (uint32_t)((double)extra_ms * rate / 1000.0) : 0;
+		uint32_t cur = *(volatile const uint32_t *)((const char *)s + 0x1a10), told = AT(s, 0x18f4);
+		int has_it = session == with_margin && cur == with_latency && cur != told;
+		if (!off && add > 0 && !has_it) {
+			with_margin = session, with_latency = cur + add;
 			*(volatile uint32_t *)((char *)s + 0x1a10) = cur + add;
 			L("playout (102): margin override +%ld ms (%u samples), latency %u -> %u", extra_ms, add, cur, cur + add);
 			latency = (int32_t)(cur + add);
@@ -6712,6 +7016,7 @@ EXPORT int32_t AirPlayReceiverSessionReadAudio(void *session, uint32_t type, uin
 			*(volatile uint32_t *)((char *)s + 0x1a10) = (uint32_t)latency + add;
 			L("playout (102): margin re-armed after the stream reset (+%ld ms), latency %d -> %u", extra_ms, latency, latency + add);
 			P.latency = latency = (int32_t)((uint32_t)latency + add);
+			with_margin = session, with_latency = (uint32_t)latency;
 		}
 	}
 	double gap = P.reads ? now - P.last : 0, since = now - P.last;	/* since: also for a window's first read */
@@ -7096,7 +7401,7 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 		if (max_path > sizeof u->sun_path) max_path = sizeof u->sun_path;
 		if (u->sun_path[0] != '\0' && strnlen(u->sun_path, max_path) == 15 &&
 		    memcmp(u->sun_path, "/tmp/iAp2Socket", 15) == 0) {
-			if (!disabled() && access(NP_DOWN, F_OK) == 0) {
+			if (!disabled() && !wired_passthrough_now() && access(NP_DOWN, F_OK) == 0) {
 				/* carplay_iAP2.service uses Type=simple, so AppProjection can race
 				 * iAP2Service-2.0 binding /tmp/iAp2Socket. Pass real connect errors
 				 * back for up to NP_CONNECT_GRACE_MS so AppProjection's native 50 ms
@@ -8180,6 +8485,38 @@ int cpaac_carplay_session_active(void)
 	return __atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
 }
 
+static int is_wireless_rtsp_peer(const struct sockaddr_storage *local,
+				 const struct sockaddr_storage *peer,
+				 unsigned int wlan0_idx, unsigned int ncm0_idx,
+				 int sess_is_wl)
+{
+	if (!local || !peer) return 0;
+	if (peer->ss_family == AF_INET) {
+		uint32_t ip = ntohl(((const struct sockaddr_in *)peer)->sin_addr.s_addr);
+		if ((ip >> 24) == 127 || (ip & 0xFFFF0000u) == 0xA9FE0000u) return 0;
+		return (ip & 0xFFFFFF00u) == 0x0A2A0000u;
+	}
+	if (peer->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)peer;
+		const uint8_t *b = s6->sin6_addr.s6_addr;
+		if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) return 0;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			if (b[12] == 127 || (b[12] == 169 && b[13] == 254)) return 0;
+			return (b[12] == 10 && b[13] == 42 && b[14] == 0);
+		}
+		uint32_t lscope = (local->ss_family == AF_INET6)
+			? ((const struct sockaddr_in6 *)local)->sin6_scope_id : 0;
+		if (ncm0_idx != 0 && (s6->sin6_scope_id == ncm0_idx || lscope == ncm0_idx))
+			return 0;
+		if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+			return wlan0_idx != 0
+				? (s6->sin6_scope_id == wlan0_idx || lscope == wlan0_idx)
+				: (sess_is_wl && s6->sin6_scope_id == 0);
+		}
+	}
+	return 0;
+}
+
 int cpaac_teardown_wireless_session(void)
 {
 	int cleared_wl = 0;
@@ -8204,6 +8541,7 @@ int cpaac_teardown_wireless_session(void)
 	int ds_cfd = ds_shutdown_session(NULL);
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
+	unsigned int ncm0_idx = if_nametoindex("ncm0");
 	int shut_count = 0;
 	DIR *dir = opendir("/proc/self/fd");
 	if (dir) {
@@ -8233,26 +8571,7 @@ int cpaac_teardown_wireless_session(void)
 
 			if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) continue;
 
-			int is_wl_peer = 0;
-			if (peer.ss_family == AF_INET) {
-				uint32_t ip = ntohl(((struct sockaddr_in *)&peer)->sin_addr.s_addr);
-				if ((ip >> 24) == 127) continue;
-				if ((ip & 0xFFFFFF00u) == 0x0A2A0000u || sess_is_wl) is_wl_peer = 1;
-			} else if (peer.ss_family == AF_INET6) {
-				const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&peer;
-				const uint8_t *b = s6->sin6_addr.s6_addr;
-				if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) continue;
-				if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
-					if (b[12] == 127) continue;
-					if ((b[12] == 10 && b[13] == 42 && b[14] == 0) || sess_is_wl) is_wl_peer = 1;
-				} else if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
-					if ((wlan0_idx != 0 && s6->sin6_scope_id == wlan0_idx) || sess_is_wl)
-						is_wl_peer = 1;
-				} else if (sess_is_wl) {
-					is_wl_peer = 1;
-				}
-			}
-			if (is_wl_peer) {
+			if (is_wireless_rtsp_peer(&local, &peer, wlan0_idx, ncm0_idx, sess_is_wl)) {
 				if (shutdown(fd, SHUT_RDWR) == 0) shut_count++;
 			}
 		}

@@ -101,6 +101,7 @@ enum Lang {
     Pl,
     Es,
     Sk,
+    Da,
 }
 
 impl Lang {
@@ -116,6 +117,7 @@ impl Lang {
             "pl" | "pl_pl" | "pl-pl" | "polski" | "polish" => Some(Self::Pl),
             "es" | "es_es" | "es-es" | "espanol" | "español" | "spanish" => Some(Self::Es),
             "sk" | "sk_sk" | "sk-sk" | "slovenčina" | "slovencina" | "slovensky" | "slovak" => Some(Self::Sk),
+            "da" | "da_dk" | "da-dk" | "dansk" | "danish" => Some(Self::Da),
             "en" | "en_us" | "en-us" | "en_gb" | "en-gb" | "english" => Some(Self::En),
             _ => None,
         }
@@ -132,6 +134,7 @@ impl Lang {
             Self::Pl => "pl",
             Self::Es => "es",
             Self::Sk => "sk",
+            Self::Da => "da",
         }
     }
 }
@@ -447,6 +450,47 @@ fn scan_oem_platform() -> (Option<bool>, Option<bool>) {
     (non_ev, can_2d)
 }
 
+/// The parent vehicle code (`-pvv:0x1A`) that AppLauncher gives one of the unit's own programs
+fn parse_vehicle_code(args: &[&str]) -> Option<String> {
+    if !is_hmi_launch_prog(args.first()?) {
+        return None;
+    }
+    let code = args[1..].iter().find_map(|a| a.strip_prefix("-pvv:"))?.trim();
+    code.strip_prefix("0x").is_some_and(|h| u32::from_str_radix(h, 16).is_ok()).then(|| code.to_string())
+}
+
+/// the vehicle code of this unit now, None while none of its own programs runs
+fn running_vehicle_code() -> Option<String> {
+    std::fs::read_dir("/proc").ok()?.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))).find_map(|e| {
+        let raw = std::fs::read(e.path().join("cmdline")).ok()?;
+        let args: Vec<&str> = raw.split(|&b| b == 0).filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| !p.is_empty()).collect();
+        parse_vehicle_code(&args)
+    })
+}
+
+/// A Kia Sportage NQ5 with firmware 260319: only there the climate is read and commanded its way (climate_can.rs).
+/// The code is kept for a start before those programs run; `wait`: only the very first start has to wait for them.
+fn detect_nq5_260319(wait: bool) -> bool {
+    const KEPT: &str = "/rw_data/om/iap2/vs_pvv";
+    if !std::fs::read_to_string("/etc/version.txt").is_ok_and(|v| climate_can::is_260319(&v)) {
+        return false;
+    }
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(code) = running_vehicle_code() {
+            persist_if_changed(KEPT, &code);
+            return climate_can::is_nq5(&code);
+        }
+        if let Ok(code) = std::fs::read_to_string(KEPT) {
+            return climate_can::is_nq5(&code);
+        }
+        if !wait || Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn detect_ioniqapp_vehicle_override() -> Option<bool> {
     let text = std::fs::read_to_string("/rw_data/ioniqapp/settings.conf").ok()?;
     for line in text.lines() {
@@ -625,6 +669,7 @@ fn petrol_labels(lang: Lang) -> [&'static str; 4] {
         Lang::Pl => ["Płyn chłodniczy", "Skrzynia biegów", "Średnie spalanie", "Do przeglądu"],
         Lang::Es => ["Refrigerante", "Caja de cambios", "Consumo medio", "Próxima revisión en"],
         Lang::Sk => ["Chladiaca kvapalina", "Prevodovka", "Priem. spotreba", "Ďalší servis o"],
+        Lang::Da => ["Kølevæske", "Gearkasse", "Gns. forbrug", "Næste service om"],
     }
 }
 
@@ -779,6 +824,22 @@ fn car_rows(p: &Profile) -> Vec<SettingRow> {
             "Vyhrievaný volant",
             "Príprava batérie",
             "Stíšiť upozornenie na rýchlosť",
+        ),
+        Lang::Da => (
+            "Bilens startskærm",
+            "Åbn IONIQ Tools",
+            "Batteri",
+            "Rækkevidde",
+            "Batteritemperatur",
+            "Udetemperatur",
+            "12 V batteri",
+            "Kilometertæller",
+            "Sæder (fører / passager)",
+            "Styring",
+            "Elbagrude",
+            "Ratvarme",
+            "Batteriforvarmning",
+            "Slå hastighedsadvarsel fra",
         ),
         Lang::En => (
             "Car home screen",
@@ -1040,6 +1101,20 @@ fn comfort_rows(p: &Profile) -> Vec<SettingRow> {
             "Vyhrievanie sedadla spolujazdca",
             "Vetranie sedadla spolujazdca",
         ],
+        Lang::Da => [
+            "Klima",
+            "Klima tændt",
+            "Forrudeafrimning (MAX)",
+            "Luft: ansigt",
+            "Luft: ansigt + fødder",
+            "Luft: fødder",
+            "Luft: fødder + forrude",
+            "Sæder",
+            "Sædevarme, fører",
+            "Sædeventilation, fører",
+            "Sædevarme, passager",
+            "Sædeventilation, passager",
+        ],
         Lang::En => [
             "Climate",
             "Climate on",
@@ -1182,6 +1257,16 @@ fn rear_seat_rows(p: &Profile) -> Vec<SettingRow> {
                 "Vetranie zadného sedadla ľavé",
                 "Vyhrievanie zadného sedadla pravé",
                 "Vetranie zadného sedadla pravé",
+            ],
+        ),
+        Lang::Da => (
+            "Sæder",
+            "Bagsæder (venstre / højre)",
+            [
+                "Sædevarme, bag venstre",
+                "Sædeventilation, bag venstre",
+                "Sædevarme, bag højre",
+                "Sædeventilation, bag højre",
             ],
         ),
         Lang::En => (
@@ -1483,18 +1568,35 @@ const RADIO_PAUSED: &str = "/rw_data/om/iap2/vs_radio_paused";
 /// The program micommanager takes commands from (templates/iap2_bridge.sh.in puts it there)
 const SENDER: &str = "/tmp/CANService";
 
-/// Shown when the car did not start FM for a station: without it the Radio app looks broken
-fn fm_off_notice(lang: Lang) -> Notice {
-    let (title, text) = match lang {
-        Lang::En => ("FM is not on", "Turn on FM in the car first, then choose the station here."),
-        Lang::De => ("UKW ist aus", "Zuerst UKW im Auto einschalten, dann hier den Sender wählen."),
-        Lang::Fr => ("La FM est éteinte", "Allumez d'abord la FM dans la voiture, puis choisissez la station ici."),
-        Lang::It => ("FM spenta", "Accendi prima la FM nell'auto, poi scegli qui la stazione."),
-        Lang::Sv => ("FM är av", "Slå först på FM i bilen och välj sedan station här."),
-        Lang::Tr => ("FM kapalı", "Önce araçta FM'i açın, sonra istasyonu buradan seçin."),
-        Lang::Pl => ("FM nie gra", "Najpierw włącz FM w aucie, potem wybierz tu stację."),
-        Lang::Es => ("La FM está apagada", "Enciende primero la FM en el coche y luego elige aquí la emisora."),
-        Lang::Sk => ("FM nehrá", "Najprv zapnite FM v aute, potom tu vyberte stanicu."),
+/// Shown when the car did not bring FM or DAB audio over within START_LIMIT (#147).
+fn radio_off_notice(lang: Lang, source: u16) -> Notice {
+    let is_dab = source == radio::DAB;
+    let (title, text) = if is_dab {
+        match lang {
+            Lang::En => ("DAB did not start", "Tap the station again or turn on DAB in the car first."),
+            Lang::De => ("DAB ist aus", "Erneut tippen oder zuerst DAB im Auto einschalten."),
+            Lang::Fr => ("La radio DAB est éteinte", "Touchez à nouveau ou activez d'abord le DAB dans la voiture."),
+            Lang::It => ("DAB spento", "Tocca di nuovo oppure accendi prima il DAB nell'auto."),
+            Lang::Sv => ("DAB är av", "Tryck igen eller slå först på DAB i bilen."),
+            Lang::Tr => ("DAB kapalı", "Tekrar dokunun veya önce araçta DAB'ı açın."),
+            Lang::Pl => ("DAB nie gra", "Dotknij ponownie lub najpierw włącz DAB w aucie."),
+            Lang::Es => ("DAB está apagado", "Toca de nuevo o enciende primero DAB en el coche."),
+            Lang::Sk => ("DAB nehrá", "Ťuknite znova alebo najprv zapnite DAB v aute."),
+            Lang::Da => ("DAB er slukket", "Tryk igen eller tænd først DAB i bilen."),
+        }
+    } else {
+        match lang {
+            Lang::En => ("FM is not on", "Turn on FM in the car first, then choose the station here."),
+            Lang::De => ("UKW ist aus", "Zuerst UKW im Auto einschalten, dann hier den Sender wählen."),
+            Lang::Fr => ("La FM est éteinte", "Allumez d'abord la FM dans la voiture, puis choisissez la station ici."),
+            Lang::It => ("FM spenta", "Accendi prima la FM nell'auto, poi scegli qui la stazione."),
+            Lang::Sv => ("FM är av", "Slå först på FM i bilen och välj sedan station här."),
+            Lang::Tr => ("FM kapalı", "Önce araçta FM'i açın, sonra istasyonu buradan seçin."),
+            Lang::Pl => ("FM nie gra", "Najpierw włącz FM w aucie, potem wybierz tu stację."),
+            Lang::Es => ("La FM está apagada", "Enciende primero la FM en el coche y luego elige aquí la emisora."),
+            Lang::Sk => ("FM nehrá", "Najprv zapnite FM v aute, potom tu vyberte stanicu."),
+            Lang::Da => ("FM er slukket", "Tænd først FM i bilen, og vælg derefter stationen her."),
+        }
     };
     Notice { title: title.into(), text: text.into(), symbol: "radio".into() }
 }
@@ -1510,6 +1612,9 @@ impl radio::Tuner for CarRadio {
     }
     fn next_dab(&mut self) -> Result<(), String> {
         radio::next_dab()
+    }
+    fn prev_dab(&mut self) -> Result<(), String> {
+        radio::prev_dab()
     }
     fn pause(&mut self) {
         std::thread::sleep(Duration::from_millis(100));
@@ -1703,7 +1808,8 @@ fn volumes_written(message: &[u8]) -> Vec<VolWrite> {
 /// The commands leave from a thread of their own: a slow D-Bus must not hold the phone's answers up.
 /// The second frame of a pair is the release, sent atomically by `<program> call-pair` so `SIGTERM`
 /// mid-press cannot leave a button held down:
-/// 120 ms (seats on 0x4A2 / 2D 0x03D), 20 ms (2D 0x034 blower-off second step), 300 ms (off, defrost, rear window, wheel).
+/// 120 ms (seats on 0x4A2 / 2D 0x03D), 20 ms (2D 0x034 blower-off second step), at once (the second frame of the
+/// OFF button on 260319), 300 ms (off, defrost, rear window, wheel).
 fn sender(program: String, allow_path: Option<String>) -> SyncSender<Vec<Frame>> {
     let (to, frames) = sync_channel::<Vec<Frame>>(8);
     std::thread::spawn(move || {
@@ -1726,6 +1832,8 @@ fn sender(program: String, allow_path: Option<String>) -> SyncSender<Vec<Frame>>
                     120
                 } else if id == 0x034 && release[7] == 0xF7 {
                     20
+                } else if id == 0x49F && release[7] == 0xDF {
+                    0
                 } else {
                     300
                 };
@@ -1810,6 +1918,8 @@ fn run(
     kept_file: Option<&str>,
     notice_fifo: Option<&str>,
 ) -> io::Result<()> {
+    // 260319 sends a climate frame only when it changes: one kept from an earlier start could be shown for a whole drive
+    let kept_file = kept_file.filter(|_| !climate_can::nq5_260319());
     let allow_path = commands.map(|(a, _)| a);
     let sender_prog = commands.map(|(_, p)| p.to_string());
     let allowed = || {
@@ -2386,13 +2496,28 @@ fn run(
                                 "ioniq_tools" => {
                                     if let Some(script) = active_profile.tools_script.clone() {
                                         std::thread::spawn(move || {
-                                            let _ = std::process::Command::new("/bin/sh")
+                                            let st = std::process::Command::new("/bin/sh")
                                                 .arg(&script)
-                                                .arg("control")
+                                                .arg("open_control")
+                                                .arg("carplay")
                                                 .stdin(std::process::Stdio::null())
                                                 .stdout(std::process::Stdio::null())
                                                 .stderr(std::process::Stdio::null())
                                                 .status();
+                                            // Fallback for older ioniq-starkey.sh (< v2.9.0-beta10) lacking `open_control`:
+                                            // bump `/run/ioniqapp/starkey.n` directly without overwriting `starkey_mode` (#176).
+                                            if !st.is_ok_and(|s| s.success()) {
+                                                let prev_cnt = std::fs::read_to_string("/run/ioniqapp/starkey.n")
+                                                    .ok()
+                                                    .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+                                                    .unwrap_or(0);
+                                                let now_s = SystemTime::now()
+                                                    .duration_since(UNIX_EPOCH)
+                                                    .map_or(0, |d| d.as_secs());
+                                                let line = format!("{} {}\n", prev_cnt.saturating_add(1), now_s);
+                                                let _ = std::fs::create_dir_all("/run/ioniqapp");
+                                                let _ = replace("/run/ioniqapp/starkey.n", line.as_bytes());
+                                            }
                                             let res = volume::request_home_screen();
                                             vs_log!(
                                                 "[iap2vs] {} car page: Open IONIQ Tools -> {}",
@@ -2439,6 +2564,10 @@ fn run(
                                             Lang::Sk => (
                                                 "Upozornenie na rýchlosť",
                                                 "Stíšenie odoslané do nastavení vozidla.",
+                                            ),
+                                            Lang::Da => (
+                                                "Hastighedsadvarsel",
+                                                "Lydløs sendt til bilens indstillinger.",
                                             ),
                                             Lang::En => (
                                                 "Speed-limit warning",
@@ -2517,6 +2646,11 @@ fn run(
                                                     "Vyžiadaná — ohrev začne asi o 1 min, ak je batéria studená.",
                                                 ),
                                                 (Lang::Sk, false) => ("Príprava batérie", "Zastavená."),
+                                                (Lang::Da, true) => (
+                                                    "Batteriforvarmning",
+                                                    "Anmodet - opvarmning starter inden for ca. 1 min., hvis batteriet er koldt.",
+                                                ),
+                                                (Lang::Da, false) => ("Batteriforvarmning", "Stoppet."),
                                                 (Lang::En, true) => (
                                                     "Battery pre-conditioning",
                                                     "Requested — heating starts within ~1 min if pack is cold.",
@@ -2834,9 +2968,9 @@ fn run(
                     radio::Step::Tune(s) => {
                         let _ = radio_tx.send((radio::Go::Tune(s), leave));
                     }
-                    radio::Step::NoSound => {
-                        vs_log!("[iap2vs] {} radio: the car did not start it (source {:?})", uptime(), fm.source());
-                        let notice = fm_off_notice(active_profile.lang);
+                    radio::Step::NoSound(src) => {
+                        vs_log!("[iap2vs] {} radio: the car did not start source {src} (current {:?})", uptime(), fm.source());
+                        let notice = radio_off_notice(active_profile.lang, src);
                         answers.extend(push_notice(&mut notice_history, &mut state, notice, &mut notice_hide_at));
                     }
                     radio::Step::NoStation => vs_log!("[iap2vs] {} radio: the tuner did not follow", uptime()),
@@ -3128,8 +3262,10 @@ fn unpause(file: &Path, patience: Duration) {
 }
 
 fn main() {
+    // for every command: `call` runs as a child of its own and refuses frames by it
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    climate_can::set_nq5_260319(detect_nq5_260319(args.first() == Some(&"run")));
     match args[..] {
         ["describe", ref rest @ ..] if matches!(rest.len(), 0 | 1 | 2 | 3 | 4 | 5) => {
             let (seat_slice, allow_opt) = match rest.len() {
@@ -3493,6 +3629,18 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_code_comes_from_the_units_own_programs() {
+        let sportage = ["/app/bin/AppHomeScreen", "-gui:1", "-vv:26", "-pvv:0x1A", "-dt:4", "-et:0"];
+        assert!(climate_can::is_nq5(&parse_vehicle_code(&sportage).unwrap()));
+        let ioniq5 = ["/app/bin/ApplicationManager", "-vv:38", "-pvv:0x26", "-et:8"];
+        assert!(!climate_can::is_nq5(&parse_vehicle_code(&ioniq5).unwrap()));
+        assert_eq!(parse_vehicle_code(&["/bin/grep", "-pvv:0x1A"]), None);
+        assert_eq!(parse_vehicle_code(&["/app/bin/AppHomeScreen", "-pvv:"]), None);
+        assert_eq!(parse_vehicle_code(&["/app/bin/AppHomeScreen", "-gui:1"]), None);
+        assert_eq!(parse_vehicle_code(&[]), None);
+    }
+
+    #[test]
     fn parse_oem_cmdline_distinguishes_elantra_2d_ice_and_ev6_ioniq5_3d_ev() {
         let scan = |cmds: &[&[&str]]| {
             let mut non_ev = None;
@@ -3772,7 +3920,7 @@ mod tests {
             for (seats, is_ev, full) in [([0, 0], false, false), ([6, 6], false, true), ([6, 6], true, false)] {
                 climate_can::set_seats(seats);
                 for style in 0..3 {
-                    for lang in ["en", "de", "fr", "it", "sv", "tr", "pl", "es", "sk"] {
+                    for lang in ["en", "de", "fr", "it", "sv", "tr", "pl", "es", "sk", "da"] {
                         let off = Profile {
                             is_2d: true,
                             is_ev,
@@ -4020,6 +4168,25 @@ mod tests {
         let rows_es = car_rows(&p_es);
         assert!(rows_es.iter().any(|r| r.id == "range" && r.label == "Autonomía"));
         assert!(rows_es.iter().any(|r| r.id == "precond" && r.label == "Preacondicionamiento de la batería"));
+
+        for alias in ["da", "da_dk", "da-dk", "dansk", "lang=Danish", "DA_DK"] {
+            assert_eq!(Lang::parse(alias), Some(Lang::Da), "{alias}");
+        }
+        assert_eq!(Lang::Da.code(), "da");
+        let p_da = Profile {
+            lang: Lang::Da,
+            ..full_profile()
+        };
+        let rows_da = car_rows(&p_da);
+        assert!(rows_da.iter().any(|r| r.id == "battery" && r.label == "Batteri"));
+        assert!(rows_da.iter().any(|r| r.id == "range" && r.label == "Rækkevidde"));
+        assert!(rows_da.iter().any(|r| r.id == "precond" && r.label == "Batteriforvarmning"));
+        assert_eq!(rows_da.len(), car_rows(&p).len());
+
+        // Band-aware radio start-timeout notices (#147):
+        assert_eq!(radio_off_notice(Lang::De, radio::FM).title, "UKW ist aus");
+        assert_eq!(radio_off_notice(Lang::De, radio::DAB).title, "DAB ist aus");
+        assert_eq!(radio_off_notice(Lang::Da, radio::DAB).title, "DAB er slukket");
     }
 
     #[test]
