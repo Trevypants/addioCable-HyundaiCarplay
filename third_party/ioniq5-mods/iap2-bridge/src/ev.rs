@@ -25,6 +25,7 @@ use iap2_csm::{put_param, split_params};
 use livi_helper_stack::vehicle::{Plugs, Vehicle};
 use livi_helper_stack::{ChannelError, ControlChannel};
 
+use crate::car_consumption::{CarConsumption, Formula, Live, raise_values};
 use crate::conf::Conf;
 use crate::log;
 
@@ -410,7 +411,12 @@ pub fn consumption_model_json(aux_power_w: u32) -> String {
 /// prefers live 60 s-smoothed `aux_w + battery_heater_w` when measured (IONIQ 5/6), falling back
 /// to the ambient-temperature `AUX_CURVE` (`12 C -> 600 W`, `0 C -> 1200 W`, `20 C -> 400 W`) on
 /// models like Kia EV6 (`0x226` / `0x0882_2501`), or `400 W` before ambient temperature is seen.
+///
+/// The car's own consumption already holds its heating, so next to that goes the lower of the two.
 pub fn carplay_aux_power_w(tel: &EvTelemetry) -> u32 {
+    if tel.car_wh_per_km.is_some() {
+        return ((tel.lower_aux_w() + 50) / 100 * 100).clamp(200, 3_500);
+    }
     if let Some(measured) = tel.aux_w {
         return ((measured.saturating_add(tel.battery_heater_w) + 50) / 100 * 100).clamp(200, 10_000);
     }
@@ -585,6 +591,26 @@ fn aux_forecast(aux_w: Option<u32>, heater_w: u32, outside_c: Option<f32>) -> Ve
     points.into_iter().map(|(sec, w)| (sec, u64::from(w))).collect()
 }
 
+/// Drivetrain (PMSM + inverter) loss in W at this speed (m/s) and wheel power (W).
+fn drivetrain_loss_w(speed_ms: f64, wheel_w: f64) -> f64 {
+    wheel_w.abs() * if wheel_w >= 0.0 { 0.08 } else { 0.12 } + speed_ms * 8.0
+}
+
+/// Internal resistance of the HV pack in ohm, cold-temperature compensated, and its nominal voltage.
+fn pack_ohm_and_v(is_2d: bool, battery_c: f32) -> (f64, f64) {
+    let (base_r_ohm, v_nom): (f64, f64) = if is_2d {
+        (0.065, 310.0)
+    } else {
+        (0.055, 697.0)
+    };
+    let cold_r_mult = if battery_c < 20.0 {
+        1.0 + f64::from((20.0 - battery_c).clamp(0.0, 35.0)) * 0.025
+    } else {
+        1.0
+    };
+    (base_r_ohm * cold_r_mult, v_nom)
+}
+
 /// Encode clean-room protobuf `VehicleEnergyModelData` (Android Auto GAL Sensor 23 / 25)
 /// in base SI units (Wh, W, m/s, N, degC, s) for Google Maps EV Routing & arrival battery forecast.
 #[cfg(test)]
@@ -643,18 +669,26 @@ pub fn encode_aa_energy_model_live(
     pb_bytes(&mut out, 2, &road);
 
     // Field 3: Drivetrain (PMSM + inverter) loss map vs speed (m/s) and wheel power (W, sint32)
-    let mut dt_map = Vec::with_capacity(280);
-    const SPEEDS_MS: [f32; 5] = [0.0, 10.0, 20.0, 30.0, 40.0];
+    // With the car's own consumption: what this model lacks at each speed is a loss too. Maps fills in
+    // between the speeds, so they are closer together then.
+    let (r_ohm, v_nom) = pack_ohm_and_v(profile.is_2d, battery_c);
+    let formula = Formula {
+        road_load: (a_n, b_ns_m, c_ns2_m2),
+        drivetrain_loss_w,
+        pack_ohm: r_ohm,
+        pack_v: v_nom,
+        aux_w: tel.map_or(0, EvTelemetry::lower_aux_w),
+    };
+    let car_wh_per_km = tel.and_then(|t| t.car_wh_per_km);
+    let (rows, row_ms) = if car_wh_per_km.is_some() { (17, 2.5) } else { (5, 10.0) };
+    let mut dt_map = Vec::with_capacity(rows * 110);
     const WHEEL_POWERS_W: [i32; 8] = [-60_000, -30_000, -10_000, 0, 10_000, 30_000, 60_000, 120_000];
-    for &spd in &SPEEDS_MS {
+    for spd in (0..rows).map(|i| i as f32 * row_ms) {
+        let shortfall_w = car_wh_per_km.map_or(0.0, |car| formula.shortfall_w(car, f64::from(spd)));
         let mut row = Vec::with_capacity(64);
         pb_f32(&mut row, 1, spd);
         for &pw in &WHEEL_POWERS_W {
-            let loss_w = if pw >= 0 {
-                (pw as f64 * 0.08 + spd as f64 * 8.0).round() as u64
-            } else {
-                ((-pw) as f64 * 0.12 + spd as f64 * 8.0).round() as u64
-            };
+            let loss_w = (drivetrain_loss_w(f64::from(spd), f64::from(pw)) + shortfall_w).round() as u64;
             let mut pt = Vec::with_capacity(14);
             pb_sint32(&mut pt, 1, pw);
             pb_wrapped_u64(&mut pt, 2, loss_w);
@@ -681,17 +715,6 @@ pub fn encode_aa_energy_model_live(
     pb_bytes(&mut out, 4, &chg_curve);
 
     // Field 5: HV pack I^2*R internal losses vs battery power (W, sint32), cold-temperature compensated
-    let (base_r_ohm, v_nom): (f64, f64) = if profile.is_2d {
-        (0.065, 310.0)
-    } else {
-        (0.055, 697.0)
-    };
-    let cold_r_mult = if battery_c < 20.0 {
-        1.0 + f64::from((20.0 - battery_c).clamp(0.0, 35.0)) * 0.025
-    } else {
-        1.0
-    };
-    let r_ohm = base_r_ohm * cold_r_mult;
     const BATT_POWERS_W: [i32; 8] = [-100_000, -50_000, -20_000, 0, 20_000, 50_000, 100_000, 180_000];
     let mut pack_losses = Vec::with_capacity(96);
     for &bp in &BATT_POWERS_W {
@@ -782,8 +805,8 @@ pub fn build_aa_ev_snapshot_bytes(
         let cap_wh = tel.effective_capacity_wh(profile);
         let wh = tel.effective_energy_wh(profile, e3, fixed_soc.is_some());
         let range = fixed_range
-            .or(tel.range_km)
-            .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
+            .or(tel.lower_range_km())
+            .unwrap_or((wh / tel.wh_per_km(profile)) as u16);
         let low = tel.low_soc_warn.unwrap_or(e3 <= 20_000);
         let mut fl = AA_EV_FLAG_READY;
         if low {
@@ -893,6 +916,8 @@ pub struct EvModels {
     charging: Arc<[u8]>,
     consumption: Arc<[u8]>,
     aux_power_w: Arc<AtomicU32>,
+    /// `EvTelemetry::car_wh_per_km`, 0 = unknown
+    car_wh_per_km: Arc<AtomicU32>,
 }
 
 impl EvModels {
@@ -910,6 +935,7 @@ impl EvModels {
             charging: Arc::from(chg),
             consumption: Arc::from(con),
             aux_power_w: Arc::new(AtomicU32::new(DEFAULT_AUX_POWER_W)),
+            car_wh_per_km: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -918,8 +944,22 @@ impl EvModels {
             .store(aux_w.clamp(200, 10_000), Ordering::Relaxed);
     }
 
+    /// The auxiliary power and the car's own consumption, for the next status update.
+    pub fn set_consumption(&self, tel: &EvTelemetry) {
+        self.set_aux_power_w(carplay_aux_power_w(tel));
+        self.car_wh_per_km.store(tel.car_wh_per_km.unwrap_or(0), Ordering::Relaxed);
+    }
+
     fn consumption_bytes(&self) -> Vec<u8> {
         let w = self.aux_power_w.load(Ordering::Relaxed);
+        let car = self.car_wh_per_km.load(Ordering::Relaxed);
+        if car > 0
+            && let Some(raised) = raise_values(&consumption_model_json(w), car)
+        {
+            let mut con = raised.into_bytes();
+            con.push(0);
+            return con;
+        }
         if w == DEFAULT_AUX_POWER_W {
             return self.consumption.to_vec();
         }
@@ -959,6 +999,7 @@ impl Default for EvModels {
             charging: Arc::from(chg),
             consumption: Arc::from(con),
             aux_power_w: Arc::new(AtomicU32::new(DEFAULT_AUX_POWER_W)),
+            car_wh_per_km: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -1004,6 +1045,10 @@ pub struct EvTelemetry {
     /// Climate + 12 V power, smoothed (see `AuxPower`). Without the battery heater.
     pub aux_w: Option<u32>,
     pub battery_heater_w: u32,
+    /// Charge and ranges that belong together, for the car's own consumption
+    pub live: Live,
+    /// The car's own consumption (see `CarConsumption`)
+    pub car_wh_per_km: Option<u32>,
 }
 
 /// Smooths the measured auxiliary power of the IONIQ 5 and 6 for `EvTelemetry::aux_w`. The raw values change
@@ -1105,6 +1150,39 @@ impl EvTelemetry {
         self.has_bms_200ms && self.charging == Some(false)
     }
 
+    /// The range the car shows: the lower one while it sends two.
+    fn lower_range_km(&self) -> Option<u16> {
+        self.live.range_km().or(self.range_km)
+    }
+
+    /// For a range from the charge while the car has sent none.
+    fn wh_per_km(&self, profile: &EvProfile) -> u32 {
+        self.car_wh_per_km.unwrap_or(profile.wh_per_km).max(1)
+    }
+
+    /// Climate + 12 V power for a whole drive: what is measured now or what is normal at this temperature,
+    /// whichever is lower. Heating is highest at the start and then fades.
+    fn lower_aux_w(&self) -> u32 {
+        let normal = aux_curve_w(self.outside_temp_c.unwrap_or(20.0));
+        self.aux_w.map_or(normal, |now| now.min(normal))
+    }
+
+    /// Start with the car's consumption of the last drive.
+    pub fn with_saved_consumption(mut self, profile: &EvProfile, soc_file: &str) -> Self {
+        let mut car = CarConsumption::load(consumption_file(soc_file).as_deref());
+        self.follow_consumption(profile, &mut car, Instant::now());
+        self
+    }
+
+    /// Bring the car's own consumption up to date. Returns whether it changed.
+    fn follow_consumption(&mut self, profile: &EvProfile, car: &mut CarConsumption, now: Instant) -> bool {
+        let capacity_wh = self.effective_capacity_wh(profile);
+        let reading = if self.is_charging() { None } else { self.live.pct_per_km(capacity_wh) };
+        let changed = car.follow(reading, capacity_wh, now);
+        self.car_wh_per_km = car.wh_per_km();
+        changed
+    }
+
     pub fn effective_capacity_wh(&self, profile: &EvProfile) -> u32 {
         if profile.auto_capacity {
             self.stable_capacity_wh
@@ -1171,6 +1249,7 @@ impl EvTelemetry {
         self.hvac_temp_shown = None;
         self.aux_w = None;
         self.battery_heater_w = 0;
+        self.live = Live::default();
         BATTERY_NOW.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
         known
     }
@@ -1271,6 +1350,7 @@ impl EvTelemetry {
                         || (data[7] == 0 && self.soc_pct.is_some_and(|s| s <= 1.0))
                     {
                         self.soc_pct = Some(data[7] as f64 * 0.5);
+                        self.live.charge_pct = self.soc_pct;
                         self.has_disp_soc = true;
                         if data[7] > 0 {
                             self.battery_temp_c = self.battery_temp(data[2]).or(self.battery_temp_c);
@@ -1308,6 +1388,7 @@ impl EvTelemetry {
                     if (1..=200).contains(&data[7]) {
                         if !self.has_disp_soc {
                             self.soc_pct = Some(data[7] as f64 * 0.5);
+                            self.live.charge_pct = self.soc_pct;
                         }
                         // AC charging can leave data[4] at 0 for the whole session; data[6] is 1 in every capture of it
                         let bms_chg = (data[4] & 0x04) != 0 || (data[6] & 0x01) != 0;
@@ -1346,6 +1427,7 @@ impl EvTelemetry {
                             raw
                         };
                         self.range_km = Some(km);
+                        self.live.computer_km = Some(km);
                         self.has_vcu_dte = true;
                     }
                 }
@@ -1364,14 +1446,17 @@ impl EvTelemetry {
                             self.clu_imperial = Some(true);
                         }
                         let clu_dte = u16::from_le_bytes([data[4], data[5] & 0x03]);
-                        if !self.has_vcu_dte && (1..=1022).contains(&clu_dte) {
+                        if (1..=1022).contains(&clu_dte) {
                             let imp = imperial_dte || self.clu_imperial == Some(true);
                             let km = if imp {
                                 ((clu_dte as u32 * 1609 + 500) / 1000) as u16
                             } else {
                                 clu_dte
                             };
-                            self.range_km = Some(km);
+                            self.live.cluster_km = Some(km);
+                            if !self.has_vcu_dte {
+                                self.range_km = Some(km);
+                            }
                         }
                     }
                 }
@@ -1485,8 +1570,8 @@ pub fn status_value(
         let e3 = (soc * 1000.0).round() as u32;
         let wh = tel.effective_energy_wh(profile, e3, fixed_soc.is_some());
         let range = fixed_range
-            .or(tel.range_km)
-            .unwrap_or((wh / profile.wh_per_km.max(1)) as u16);
+            .or(tel.lower_range_km())
+            .unwrap_or((wh / tel.wh_per_km(profile)) as u16);
         let warn = tel.low_soc_warn.unwrap_or(e3 <= 20_000);
         map.insert("batteryWh".into(), serde_json::json!(wh));
         map.insert("batteryPercentE3".into(), serde_json::json!(e3));
@@ -1496,7 +1581,7 @@ pub fn status_value(
             let full = if e3 >= 10_000 {
                 (range as u64 * 100_000 / e3 as u64).min(1999) as u16
             } else {
-                (profile.battery_wh / profile.wh_per_km.max(1)).min(1999) as u16
+                (profile.battery_wh / tel.wh_per_km(profile)).min(1999) as u16
             };
             let full = if range <= 1999 { full.max(range) } else { full };
             map.insert("rangeMaxElectric".into(), serde_json::json!(full));
@@ -1555,6 +1640,13 @@ fn soh_file(soc_file: &str) -> Option<String> {
     let p = std::path::Path::new(soc_file);
     p.file_name()?;
     Some(p.with_file_name("ev-soh").to_str()?.to_string())
+}
+
+/// The car's own consumption lies there too, for a start before the car has sent its range.
+fn consumption_file(soc_file: &str) -> Option<String> {
+    let p = std::path::Path::new(soc_file);
+    p.file_name()?;
+    Some(p.with_file_name("ev-consumption").to_str()?.to_string())
 }
 
 pub fn read_soh(profile: &EvProfile, soc_file: &str) -> Option<u8> {
@@ -1815,6 +1907,9 @@ pub async fn follow_live(
         ..Default::default()
     };
     let mut last_soh = tel.soh_pct;
+    let consumption_file = consumption_file(&soc_file);
+    let mut car = CarConsumption::load(consumption_file.as_deref());
+    tel.follow_consumption(&profile, &mut car, std::time::Instant::now());
     let mut aux = AuxPower::default();
     let mut heater_seen = false;
     // Outlives a reopened socket, so a dead interface counts as quiet too.
@@ -1933,6 +2028,12 @@ pub async fn follow_live(
                                                                 urgent = true;
                                                             }
                                                         }
+                                                        if tel.follow_consumption(&profile, &mut car, std::time::Instant::now()) {
+                                                            dirty = true;
+                                                            dirty_since.get_or_insert_with(Instant::now);
+                                                            let saved = car.save(consumption_file.as_deref());
+                                                            log!("ev: the car counts with {:?} Wh/km ({:?}), saved: {saved}", tel.car_wh_per_km, tel.live);
+                                                        }
                                                     }
                                                 }
                                                 if urgent {
@@ -1994,7 +2095,7 @@ pub async fn follow_live(
                                     dirty_since = None;
                                     first_fix_deadline = None;
                                     if fixed_soc.or(tel.soc_pct).is_some() {
-                                        models.set_aux_power_w(carplay_aux_power_w(&tel));
+                                        models.set_consumption(&tel);
                                         let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                                         vehicle.push_status(&val);
                                         write_aa_ev_snapshot(AA_EV_BIN_PATH, &profile, &tel, fixed_soc, fixed_range);
@@ -2038,7 +2139,7 @@ pub async fn follow_live(
                                         if should_log {
                                             let clu_soc = tel.soc_pct.map(|s| s.floor() as u32);
                                             log!(
-                                                "ev: can {} -> raw_soc={:?}% cluster_soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={})",
+                                                "ev: can {} -> raw_soc={:?}% cluster_soc={:?}% range={:?}km chg={} (raw={:?} dc={} ac={}) cluster_range={:?}km",
                                                 can_iface.trim(),
                                                 tel.soc_pct,
                                                 clu_soc,
@@ -2046,7 +2147,8 @@ pub async fn follow_live(
                                                 tel.is_charging(),
                                                 tel.charging,
                                                 tel.dc_charging,
-                                                tel.ac_charging
+                                                tel.ac_charging,
+                                                tel.live.cluster_km
                                             );
                                             last_logged_soc = tel.soc_pct;
                                             last_logged_chg = cur_chg;
@@ -2077,7 +2179,7 @@ pub async fn follow_live(
         if last_frame.is_some_and(|t| t.elapsed() >= BUS_QUIET) {
             last_frame = None;
             if tel.forget_live_climate() {
-                models.set_aux_power_w(carplay_aux_power_w(&tel));
+                models.set_consumption(&tel);
                 let _ = std::fs::remove_file(TMP_12V_FILE);
                 let _ = std::fs::remove_file(TMP_TEMP_MAX_FILE);
                 let _ = std::fs::remove_file(TMP_HEATER_FILE);
@@ -2091,7 +2193,7 @@ pub async fn follow_live(
             let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
             if soc.is_some() && soc != last_file_soc {
                 tel.soc_pct = soc;
-                models.set_aux_power_w(carplay_aux_power_w(&tel));
+                models.set_consumption(&tel);
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
@@ -2120,7 +2222,7 @@ pub async fn follow_live(
             let soc = read_soc(TMP_SOC_FILE).or_else(|| read_soc(&soc_file));
             if soc.is_some() && soc != last {
                 tel.soc_pct = soc;
-                models.set_aux_power_w(carplay_aux_power_w(&tel));
+                models.set_consumption(&tel);
                 let val = status_value(&profile, &tel, fixed_soc, fixed_range);
                 log!("ev: charge {} % from file -> status {val}", soc.unwrap_or_default());
                 vehicle.push_status(&val);
@@ -2685,9 +2787,10 @@ mod tests {
             assert!(tel.apply_can_frame(is_2d, false, 0x8AC2_B502, &[67, 0]));
             assert_eq!(tel.range_km, Some(67));
             assert!(tel.has_vcu_dte);
-            // Subsequent CLU DTE does not overwrite VCU DTE
-            assert!(!tel.apply_can_frame(is_2d, false, 0x8882_2501, &[0, 0, 0, 0, 99, 1 << 4]));
+            // Subsequent CLU DTE does not overwrite VCU DTE, but the car's own consumption uses both
+            assert!(tel.apply_can_frame(is_2d, false, 0x8882_2501, &[0, 0, 0, 0, 99, 1 << 4]));
             assert_eq!(tel.range_km, Some(67));
+            assert_eq!(tel.live.cluster_km, Some(99));
             // 0x8AC2_B501: low_soc_warn = true
             assert!(tel.apply_can_frame(is_2d, false, 0x8AC2_B501, &[0, 0, 0, 0, 1 << 2]));
             assert_eq!(tel.low_soc_warn, Some(true));
@@ -4086,5 +4189,9 @@ mod tests {
 
     fn serde_json_value(s: &str) -> serde_json::Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    mod car_consumption_in_maps {
+        include!("car_consumption_in_maps.rs");
     }
 }
